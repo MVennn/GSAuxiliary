@@ -172,7 +172,7 @@ remote prefs 一个 JSON 字符串键 `stg_merge_groups`，v1：
 ### 6.2 设置页
 
 - 「功能」页 `category_strategy` 分区一项 `stg_merge`：`GsSwitchPreference` 总开关，打开后展开一行入口「我的策略聚合设置入口」。
-- 二级页顶部另有一行「定格后重取 → 自动重取间隔」：五档 不重取 / 1 / 3 / 5 / 10 分钟，键 `stg_merge_refresh_sec`（默认 180）。理由与实测见 §9.2。
+- 二级页顶部另有一行「定格后重取 → 自动重取间隔」：五档 不重取 / 1 / 3 / 5 / 10 分钟，键 `stg_merge_refresh_sec`（默认 600，2026-12-02 由 180 上调）。理由与实测见 §9.2。
 - 二级页 `StrategyMergeScreen`、三级页 `StrategyMergeEditScreen`，照 `QuickConfigScreen` / `QuickConfigEditScreen` 的三层路由加 `Route.StrategyMerge` / `data class Route.StrategyMergeEdit(val groupId: String)`，`RouteSaver` 的 `when` 必须补分支。
 - 组列表按 [DESIGN-SYSTEM.md](DESIGN-SYSTEM.md):201 的可配置列表行：逐条一行 `BasicComponent(title=组名, summary=条数 + 状态句)`，行尾 `✕` 用 `AppIcons.Close` 单条直删；底部「＋ 新建聚合组」用 `AppIcons.PlusThin` + `TextInputDialogSpec` 贴底弹层（:221、:316-427）；整批清空才走 `ConfirmDialogSpec`。
 - 编辑页区块顺序：`聚合组`（名称 + 启用开关）→ `成员策略` → `从组合维度导入` → `从金太阳导入` → `从聚合组导入`。
@@ -410,6 +410,27 @@ v1 数据层只在「名称与 `stId` 都为空」时才丢成员，组内按名
 
 **收尾自审的三处**：`pctFieldCache = WeakHashMap<Class<*>, Field>`（`StrategyMergeTargets.kt:404`）—— `pctOf` 逐候选名 `getDeclaredField` 未命中就抛 `NoSuchFieldException`，700 只 × 11 候选 ≈ 7700 次异常构造全压在写回那一段；缓存「已经成功读到过的那个字段」，某行该字段为 null 时回退完整候选扫描且不改缓存。`MainThreadStallWatchdog` 加 `@Volatile gen` 代次（`stop` 不 join，500ms 内重启会起第二条 `GSZX-main-watch`），并把 `stop` 从 `finish` 第一行挪进 `finally`（原来最重的活都在停表之后做）。`cleanupTemps` 的 `if (left.isEmpty()) return` 曾把 `comboSlot.release()` 一起跳过、`cancel()` 抢在记账前 `return`，于是一条 `GSZtmp…` 永久占住 10 条名额 —— 现在 `release` 与台账清空无条件先做，`cancel()` 也补一次 `cleanupTemps()`。另把几处静默失败补了日志（`cloneCard` 字段写不进去计数打 `W`、`commitCond` 撞同名 / 到上限、`comboCount` 空维从 1 条改 0、`combosOf` 空维返回 `emptyList()`），每轮 4 处调用的 `logWiring` 探针整段删除，只留 `logListAdapters(act, "finish")` 单次形态；全选耗时的三段插桩保留（微秒级，性能回归的唯一证据源）。
 
+**规模变大后的两处热点（2026-12-02）**：用户反馈「聚合的股票标签一多，最终页出现就慢，筛选也点不动」。这两处都不是算法错，而是**按规模放大**的重复工作，改完行为不变：
+
+| 热点 | 原来 | 现在 | 依据 |
+|---|---|---|---|
+| 收尾两遍整并集 | `countUpDown(merged)` 数家数 + `mergedZdfText(merged)` 再逐只 `pctOf` 算均值，1000 只 = 2000 次跨类反射 | 新增 `StrategyMergeTargets.countUpDownAndAvg()` 一趟出「涨/跌/只数/等权均值」，`zdfTextOf(avg)` 复用原来的文案格式 | 文案规则一字未改（`0.00%` / `%+.2f%%`）；家数判据仍是 `got == 0 → null` |
+| 列表页巡检 | `decorateListNow()` 每 800ms 一轮，每张卡 × 每个成员 × 每个已归组卡都走一次 `stgNameOf/stgIdOf` 跨类反射 + `claimed`/`toHide` 线性查找 | 每轮开头把「卡片 → 名称 / stId」存进 `passNames`/`passIds`（`IdentityHashMap`，改名 / 克隆即时回写、轮末清空），`claimed`/`toHide` 换身份集合，成员按「有 stId 比 id、只填名称比名字」摊成集合 | 20 组随机页面 × 20000 例对拍（`tools/audit/merge-index-equiv.mjs`）：选中的入口卡、被收的成员卡、borrow 排除三项旧新完全一致，`diffs=0` |
+ 
+**试过并回退的两处（2026-12-02，勿重复）**：① `showGrowingUnion()` 按 250ms 节流 —— 真机反馈「这一版比上一版还慢」；② 把筛选让路从进程级 `isBusy()` 改成按页 `isBusyFor(ctx)` + 静音只在「同一批数据项」时生效 —— 同样反馈更慢。两处都是**改调度**（少画中间帧、少挡一轮筛选），静态推理上只会少干活，实测却是负收益，根因未定；回退后只剩上面两条纯计算收敛。要再动调度，先加计时埋点拿到「每成员等待 / 每次巡检耗时」再改，别再靠推理。
+
+**成员取数的并行上限（2026-12-02 定）**：宿主取数只有一个「当前策略」槽位 —— 改 `AIStkStgDetailModel.m_stg.id` → 主线程 `EngineModel.setBizCommand("biz_type_for_cmd_biz_get_stg_data")` → `AIStkStgDetailBiz.getStg()`（无参，参数全由 model 状态决定）。宿主 `m_methodMap` 的 15 条命令里没有「按 id 取数」项，所以**「切策略读列表」这一层不可能并行**，多线程只能做它周边的工作：
+
+| 段 | 可并行 | 依据 |
+| --- | --- | --- |
+| 页内取数（切 stId + 回读适配器） | 否 | 单槽位 + 主线程命令；宿主取数方法无参，参数由 model 决定 |
+| 成员的股票代码集 | 是 | `StrategyComboClient.query(stId)` → `POST /gsnews/strategy/queryStrategyQuoteDetail/1.0`，实测单条 121~140ms，不占槽位 |
+| 组合临时策略建 / 删 | 否 | 账号 10 条策略上限，`comboExecutor` 单线程取一个删一个 |
+
+**试过并回退的第三处（2026-12-02，勿重复）**：按上表那条「代码集可并行」做了「后台两路预取全部成员的代码集 + 整条被并集覆盖就跳过宿主回合」，真机反馈「并没有并行，反而像同一个策略被反复取」。根因两条，缺一都要记：① 宿主仍是一次一个槽位，跳过只对「整条都落在并集里」的成员生效，肉眼看到的还是一行一行走；② `StrategyComboClient` 的请求用模块自己的 `seq` 递增（`buildBody(biz, seq, stamp)`），并发一打就把会话序号推前，宿主的下一次取数被判乱序重试 —— 用户看到的「同一个策略反复取」就是这个。预取代码、`queryCodes()` 与配套性质测试全部移除。
+
+要再动「并行」，先确认宿主是否开放「按 id 取数」或「一次取多条」的入口；只靠提请求条数凑并行，只会和宿主自己抢会话。
+
 ### 8.9 数据准确度
 
 真机逐只比对（聚合组2 / 24 成员 / 并集 754 只 / 筛选勾「涨家 + 自选（须涨）+ 全部板块」/ 保留 535 行 / 2026-11-13 12:12—12:25 午休时段）：
@@ -462,6 +483,13 @@ v1 数据层只在「名称与 `stId` 都为空」时才丢成员，组内按名
 - **到达判据加内容指纹**：`contentKey(list)` 只比 `camOf` 序列与只数，`payloadGen` 变了但内容没变就不算到达；宿主回了帧却一直同内容时，`sameSince` 超过 600ms 按「已并入放过」进入下一成员，不再白等 3000ms。
 - **并集值改为覆盖更新**：`absorb` / `absorbPrices` 原来 `containsKey` 才 put（保留首见 = 冻结行情），改为 `put` / 直接赋值；`sameContents` 从实例同一性改为逐项比 `camOf`，看门狗慢路先用宿主新实例替换并集同一只票再判等。
 - **定格后重取**：宿主只在本页重跑策略时才推成员行情，定格久了行情是旧的，所以按 `stg_merge_refresh_sec` 定时 `start(env, act, null)` 重取一轮（实测 48 只并集重取 7.9s，期间头部与家数不漂）。
+- **2026-12-02 MuMu 实测与出厂值调整**：一个 28 成员的组，首轮 4.23s、到点重取 7.22s；每个成员「请求 → 到位」固定 120–125ms（`min 120 / 中位 122 / max 125`），中间没有一次 id 被宿主改回的重发 —— 也就是说整轮耗时全是宿主回合，模块侧没有可砍的计算。旧出厂值 180s 等于每 3 分钟把整组重切一遍（伴随 28 次列表重绘、筛选整轮让路），因此出厂改为 **600s**；同时 `refreshDue` 在页面不可见（`decorView.isShown == false`）时不再触发重取，回前台立刻补一轮。
+- **成员按「除最后一维以外的前缀」排序能再省一成（2026-12-03 实测）**：144 个三维成员按前两维聚成连续块后再取数，总耗时 23.2s → **22.0s**，成员到位合计 19.0s → 18.0s（中位 132 → 124ms/成员）。只改顺序、不改成员集合，宿主对同口径相邻组合更可能复用自己那份查询结果。
+- **三维大组（144 个成员）实测：没有重复跑，但单成员变慢（2026-12-03）**：`创新高30交易日 × 量比1.0-1.5 × 流通市值` 三维生成 144 个成员，一轮 23.2s —— 日志里 `开始聚合 1 次 / 本轮结束 1 次 / 144 条到位、无重名`，入口那次重复点击被 `跳过：上一轮聚合还没结束` 挡住，**不存在同一轮重复取或整组跑两遍**。耗时构成：成员到位合计 19.0s（平均 132ms/成员，比二维组的 41ms 慢，是宿主对三维组合的回合更久）+ 组合准备 3.8s（平均 23ms）。同一轮把「空结果确认窗」`COMBO_EMPTY_CONFIRM_MS` 从 600ms 收到 300ms，总耗时 25.5s → 23.2s，并集仍是 98 只（无丢票）。
+- **成员之间的偶发 700ms 停顿：不是重绘、也不是看门狗（2026-12-02 埋点结论）**：给 `fetchNext` / `openCombo` / 吸收+重绘各埋时间戳后，二次进入的一次 5.26s 里出现 4 次 704–733ms 的 dispatch 停顿；同一次里「吸收+重绘」实测 0–1ms、看门狗强制重套 <60ms（加了 ≥60ms 才打日志的探针，一次都没触发）、组合准备常态 19–25ms 且无同量级尖峰；另一条 2.67s 的跑里完全没有这种停顿。结论：停顿是主线程被外部（宿主那段窗口）占住，不是我们的重绘或看门狗，因此没动调度。保留两行诊断日志：「看门狗重套耗时 Nms（≥60ms 才打）」与「组合准备 Xms」。
+- **取数节奏的量化误差才是主要成本（2026-12-02 A/B，28 个组合成员的组）**：`POLL_INTERVAL_MS` 原来是 120ms，而单成员「请求 → 到位」也正好是 120–125ms —— 那不是宿主慢，是被轮询粒度量化了。降到 40ms 后单成员 40–45ms、整轮 4.2–4.8s → **2.19s**；再降到 20ms 只有 2.15s（宿主回合本身约 42ms，40ms 已贴住），所以最终取 40ms。同一轮里组合临时策略的准备（`ensure` + `apply`）面 20–24ms/成员，是剩下的第二大项，但它要占宿主临时策略名额，只能串行。基线与对照都用收尾新加的「本轮结束：并集 N 只，总耗时 Xms」一行取数。
+- **跑的过程中表头会被宿主按"当前成员"重画（2026-12-02 修）**：`reapplyIfNeeded` 原本在 `state.running` 时直接早返回，连只写文本的头部修复也一起跳过，于是 28 个成员一轮里「策略个股」会在 0只 / 6只 / 2只 之间跳（真机截图证据：进入 0.7s 时 0只，2s 时 6只，4s 时 2只，而列表一直是并集）。改法：把 `if (state.running) return true` 挪到文本修复之后、`reattachIfSwapped` 之前 —— 取数窗口里只刷文本、不碰数据与 model 字段，数据交换仍归 MergeRun。修后同样的进入时刻分别是 14只 → 并集持续增长 → 收尾 173（筛选在位时显示 159/173）。
+- **存量值只能读时映射，不能写回（2026-12-02 踩坑）**：宿主侧的 remote preferences 是**只读实现**，`edit().putXxx().apply()` 会抛 `UnsupportedOperationException`；而 `ConfigSource.read()` 一抛就整份配置回退默认，默认里 `groups` 是空的，现象是「我的策略页的聚合组卡片整个消失」。所以 180 的处理改成读时映射：读到 180 就按 600 生效、不写回；设置页档位同步去掉 180、新增 1200；`read()` 的 catch 也从「回退 DEFAULT」改成「沿用上一份好快照」。
 - **配置改动即时生效**：节拍原来只在 `start()` 读一次，改成「不重取」后再没有 start，改回 3 分钟也等不到下一次自然重取 —— `onConfigChanged` 里把新节拍写进所有活着的页面状态。真机同一进程连续切换 180000ms → 60000ms → 不重取，页面未重建。
 
 ### 9.3 复验

@@ -74,9 +74,14 @@ internal const val MergeMinMembers = 2
  * 「定格后自动重取」的档位（秒），下标与 `stg_merge_refresh_labels` 一一对应。
  *
  * 0 = 不重取：并集行情就停在聚合开始那一刻（宿主的自动刷新只重跑本页这条策略，
- * 成员行情不会再推过来）。180 是出厂值，与旧常量 REFRESH_TICK_MS 一致。
+ * 成员行情不会再推过来）。600 是出厂值（2026-12-02 从 180 上调：实测一轮 28 个成员固定 3.4 秒，全是宿主回合）。
  */
-internal val MergeRefreshValues = intArrayOf(0, 60, 180, 300, 600)
+// 180 已退役：它是旧出厂值，读配置时会被按 600 解释（见 ConfigSource 的 LEGACY_REFRESH_SEC），
+// 这一档留在界面上只会让"选 180 却得到 600"看起来像 bug，所以换成 20 分钟。
+internal val MergeRefreshValues = intArrayOf(0, 60, 300, 600, 1200)
+
+/** 旧出厂的重取间隔（秒）：读取侧按新出厂值解释，界面上也要按同样的映射显示 */
+private const val LEGACY_REFRESH_SEC = 180
 
 /**
  * 智能选股 · 我的策略聚合 → 聚合组设置（二级页）。
@@ -115,7 +120,9 @@ internal fun StrategyMergeScreen(onEdit: (String) -> Unit) {
     // 隔多久再取」，与组的成员构成无关，按组各存一份只会让同一个页面出现两套节拍。
     val refreshSec by rememberIntPref(ConfigKeys.STG_MERGE_REFRESH_SEC, ConfigKeys.DEFAULT_STG_MERGE_REFRESH_SEC)
     val refreshLabels = stringArrayResource(R.array.stg_merge_refresh_labels)
-    val refreshIndex = MergeRefreshValues.indexOf(refreshSec).coerceAtLeast(0)
+    // 存量里可能还留着旧的出厂值 180（读取侧按 600 生效），界面上不能显示成"不重取"。
+    val effectiveRefreshSec = if (refreshSec == LEGACY_REFRESH_SEC) ConfigKeys.DEFAULT_STG_MERGE_REFRESH_SEC else refreshSec
+    val refreshIndex = MergeRefreshValues.indexOf(effectiveRefreshSec).coerceAtLeast(0)
     val dialogs = LocalDialogController.current
     var refreshAnchor by remember { mutableStateOf<Rect?>(null) }
 

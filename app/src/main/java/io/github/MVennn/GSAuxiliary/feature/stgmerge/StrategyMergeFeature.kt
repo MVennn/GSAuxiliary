@@ -11,6 +11,7 @@ import io.github.MVennn.GSAuxiliary.core.ConfigKeys
 import io.github.MVennn.GSAuxiliary.core.ConfigSnapshot
 import io.github.MVennn.GSAuxiliary.core.GLog
 import io.github.MVennn.GSAuxiliary.core.HookBag
+import io.github.MVennn.GSAuxiliary.core.HostSession
 import io.github.MVennn.GSAuxiliary.core.MainThreadStallWatchdog
 import io.github.MVennn.GSAuxiliary.core.MergeConfig
 import io.github.MVennn.GSAuxiliary.core.MergeGroup
@@ -119,7 +120,7 @@ private const val MAX_BUDGET_MS = 45000L
  * 空列表不改变列表签名，接着等也等不到变化。600ms 够宿主把一次真响应渲染完，
  * 又不至于让每个空组合都白等满 [StrategyMergeTargets.MEMBER_TIMEOUT_MS]。
  */
-private const val COMBO_EMPTY_CONFIRM_MS = 600L
+private const val COMBO_EMPTY_CONFIRM_MS = 300L
 
 /**
  * 定格之后的主动重取节拍。
@@ -1549,6 +1550,17 @@ class StrategyMergeFeature : Feature {
         return System.currentTimeMillis() - state.finishedAt >= state.refreshTickMs
     }
 
+    /**
+     * 页面还看得见吗（可见性只用于「要不要定时重取」，不影响别的判定）。
+     *
+     * 2026-12-02 实测：一轮 28 个成员固定花掉 3.4 秒宿主回合，其中一半以上是宿主自己的取数延迟；
+     * 页面在后台时再按点重取，纯属把宿主刷一遍、用户一点收益都没有，所以后台就不重取，
+     * 回到前台时 refreshDue 立刻为真、照常补一轮。
+     */
+    private fun pageVisible(act: Activity): Boolean = runCatching {
+        !act.isFinishing && !act.isDestroyed && act.window?.decorView?.isShown == true
+    }.getOrDefault(true)
+
     /** 配置里的秒 → 间隔毫秒；0 或负数 = 不重取，其余夹到 30s–2h，防手滑写个 1 秒把宿主刷爆 */
     private fun refreshTickMsOf(sec: Int): Long {
         if (sec <= 0) return 0L
@@ -1582,11 +1594,16 @@ class StrategyMergeFeature : Feature {
                 }
                 runCatching {
                     val adapter = synchronized(state) { state.adapterRef?.get() }
-                    if (adapter != null) reapplyIfNeeded(act, adapter, throttle = false, force = true)
+                    if (adapter != null) {
+                        val t0 = android.os.SystemClock.uptimeMillis()
+                        reapplyIfNeeded(act, adapter, throttle = false, force = true)
+                        val cost = android.os.SystemClock.uptimeMillis() - t0
+                        if (cost >= 60L) GLog.i("$LOG 看门狗重套耗时 ${cost}ms（running=${state.running}）")
+                    }
                 }.onFailure { GLog.w("$LOG 看门狗重套失败", it) }
                 // 定格之后的行情更新：宿主只会重跑本页那条策略，成员的行情它不会再推。
                 // 到点就在这里起一轮重取（start 内部会走「保留原值」的 keepOrigin 分支）。
-                if (refreshDue(state)) {
+                if (refreshDue(state) && pageVisible(act)) {
                     val e = synchronized(state) { state.env }
                     if (e != null) {
                         GLog.i("$LOG 定格已 ${System.currentTimeMillis() - state.finishedAt}ms，主动重取一轮并集行情")
@@ -1624,7 +1641,6 @@ class StrategyMergeFeature : Feature {
     ): Boolean {
         val state = stateOf(act)
         var merged = (if (state.applied) state.mergedStrong else null) ?: return false
-        if (state.running) return true
         // 用聚合时那一个适配器：页面里不止一个 ListView，按视图树重新找容易找到别的那个，
         // 写了半天其实写给了没人用的列表（真机 21:24 重套日志成功但界面纹丝不动）。
         val registered = synchronized(state) { state.adapterRef?.get() }
@@ -1686,6 +1702,11 @@ class StrategyMergeFeature : Feature {
         applyTagTexts(act, state)
         // 列表可能已经被宿主换成空占位适配器（它那条策略没股票）：先把并集适配器装回列表，
         // 否则下面写的是「不在列表上」的那个适配器，界面永远「暂无数据」= 用户看到的 0 只。
+        // 取数窗口（state.running）里，上面这一整段只写了**文本**（model 的 upNum/downNum 已被
+        // 「!state.running」挡住），数据交换与写回全归 MergeRun；到此收工，不跟它抢适配器。
+        // 2026-12-02 真机：这行早返回原先在最前面，导致跑的过程中「策略个股」被宿主按当前成员
+        // 重画成 0只 / 6只 / 2只 —— 用户看到「明明底下有股票却写 0 只」。
+        if (state.running) return true
         reattachIfSwapped(act)
         // 第一项还是同一实例 → 宿主没动过数据，列表仍是并集
         // 逐项比内容：只比长度 + 首项，会把「宿主换成另一批票、票数刚好一样、首项还是同一个实例」
@@ -1954,10 +1975,21 @@ class StrategyMergeFeature : Feature {
         var tagCount = 0
         // 这一轮页面上真实存在的策略：广播给模块 App 用这个，不用索引全量（见 ①.b）
         val live = ArrayList<StrategyStgIndex.Entry>(data.size)
+        // 本轮巡检的「卡片 → 名称 / stId」缓存：②③ 每组织一次卡都要问一遍，
+        // 现算就是 O(卡片 × 成员 × 组) 次跨类反射（见 [passNames]）。建立后本轮一直有效，
+        // 结尾清掉 —— 宿主会在页面之间复用同一批对象，留着会把上一页的旧名字当现值。
+        val passNameMap = java.util.IdentityHashMap<Any, String?>(data.size * 2)
+        val passIdMap = java.util.IdentityHashMap<Any, String?>(data.size * 2)
+        passNames = passNameMap
+        passIds = passIdMap
         for (item in data) {
             val nm = stgNameOf(item)
-            if (nm != null && entryLabels.contains(nm)) continue
             val sid = stgIdOf(item)
+            if (item != null) {
+                passNameMap[item] = nm
+                passIdMap[item] = sid
+            }
+            if (nm != null && entryLabels.contains(nm)) continue
             val tags = StrategyMergeTargets.strategyTagNames(item)
             if (!nm.isNullOrEmpty() && !sid.isNullOrEmpty()) {
                 StrategyStgIndex.remember(nm, sid)
@@ -1978,7 +2010,13 @@ class StrategyMergeFeature : Feature {
 
         // 组配置要用来补「被收起但确实存在」的成员卡（见 ①.b），先解出来；
         // 解不出来就整页不装饰，也就没有可广播的清单。
-        val merge = runCatching { StrategyMergeStore.decode(cfg.stgMergeGroups) }.getOrNull() ?: return
+        val merge = runCatching { StrategyMergeStore.decode(cfg.stgMergeGroups) }.getOrNull()
+        if (merge == null) {
+            // 组配置解不出来就不装饰了，本轮缓存随即作废（见 [passNames]）
+            passNames = null
+            passIds = null
+            return
+        }
 
         // ①.b 把**这一页实际存在的策略**广播给模块 App：两个进程不同 UID，模块 App 读不到宿主的私有数据，
         //      设置页「从金太阳导入」那份列表只能由宿主主动发（见 core/StgCatalogBroadcast）。
@@ -1995,11 +2033,30 @@ class StrategyMergeFeature : Feature {
         var renamed = 0
         var retagged = 0
         val toHide = ArrayList<Any?>()
+        // 同一张卡被两个组同时引用时只收一次：线性查改成身份集合
+        val toHideSet = java.util.IdentityHashMap<Any, Boolean>()
         // 已经被别的组拿去当入口的卡：纯条件组借卡时要避开，否则两个组抢同一张，
         // 后写的那组把名字覆盖掉，前一组就再没有入口了。
-        val claimed = ArrayList<Any?>()
+        // 身份集合：原来每次都比一遍「这张卡是不是已经归了别的组」，被归的卡一多就成了线性查找
+        val claimed = java.util.IdentityHashMap<Any, Boolean>()
         // 温和模式的日志去重：这一页每次重扫都别重复刷同一条
         val gentleNoted = HashSet<String>()
+        // 「这张卡是不是任何启用组的成员」：借卡前的排除要用，原来是每张卡 × 每组 × 每成员逐个比。
+        // 口径与 [sameMember] 一致：成员有 stId 按 id 认，只填名称按名字认。
+        val memberIdsAny = HashSet<String>(64)
+        val memberNamesAny = HashSet<String>(64)
+        for (gg in merge.groups) {
+            if (!gg.enabled) continue
+            for (m in gg.members) {
+                val mId = m.stId.trim()
+                if (mId.isNotEmpty()) {
+                    memberIdsAny.add(mId)
+                } else {
+                    val mName = m.name.trim()
+                    if (mName.isNotEmpty()) memberNamesAny.add(mName)
+                }
+            }
+        }
         for ((gi, g) in merge.groups.withIndex()) {
             if (!g.enabled) continue
             // 条数按**展开后**算，和详情页头部同一个数：口径成员不是一条策略，
@@ -2037,7 +2094,7 @@ class StrategyMergeFeature : Feature {
             var fromMember = false
             if (card == null) {
                 for (m in g.members) {
-                    val hit = data.firstOrNull { item -> claimed.none { it === item } && sameMember(m, item) }
+                    val hit = data.firstOrNull { item -> !claimed.containsKey(item) && sameMember(m, item) }
                     if (hit != null) {
                         card = hit
                         fromMember = true
@@ -2062,8 +2119,8 @@ class StrategyMergeFeature : Feature {
                     if (entryLabelGroupNames(n).isNotEmpty() || n in entryLabels) return@firstOrNull false
                     // 自己的临时策略（整轮复用那条）不能借：收尾就删，入口卡会跟着消失
                     if (n.startsWith(StrategyComboClient.TEMP_PREFIX)) return@firstOrNull false
-                    if (claimed.any { it === item }) return@firstOrNull false
-                    if (merge.groups.any { gg -> gg.enabled && gg.members.any { sameMember(it, item) } }) {
+                    if (claimed.containsKey(item)) return@firstOrNull false
+                    if (isMemberOfAnyGroup(item, memberIdsAny, memberNamesAny)) {
                         return@firstOrNull false
                     }
                     true
@@ -2079,9 +2136,11 @@ class StrategyMergeFeature : Feature {
                     // 顺序要紧：先清 donor 的行情字段、再按整组写标签，最后才插进 data ——
                     // 插进去以后再清，宿主可能已经按旧值画过一帧。
                     prepareEntryCard(clone)
+                    // 本轮缓存同步改名，免得后面的组还按旧名字找这张卡
+                    passNameMap[clone] = label
                     writeCardTags(clone, groupTagNames(g, data), clearWhenEmpty = true)
                     list.add(if (at >= 0) at else 0, clone)
-                    claimed.add(clone)
+                    claimed[clone] = true
                     if (gentleNoted.add(g.id)) {
                         val src = donor?.let { stgNameOf(it) }
                         GLog.i(
@@ -2110,7 +2169,7 @@ class StrategyMergeFeature : Feature {
                     if (entryLabelGroupNames(n).isNotEmpty()) return@firstOrNull false
                     // 自己的临时策略（整轮复用那条）更不能借：收尾就删，入口卡会跟着消失
                     if (n.startsWith(StrategyComboClient.TEMP_PREFIX)) return@firstOrNull false
-                    if (claimed.any { it === item }) return@firstOrNull false
+                    if (claimed.containsKey(item)) return@firstOrNull false
                     // 别组的**成员卡**也不能借：那组的 ③ 步会把自己的成员卡从列表里摘掉，
                     // 借过来的入口卡跟着消失，两组同时没入口。
                     if (merge.groups.any { gg -> gg.enabled && gg.members.any { sameMember(it, item) } }) {
@@ -2133,7 +2192,7 @@ class StrategyMergeFeature : Feature {
                 }
                 continue
             }
-            claimed.add(card)
+            claimed[card] = true
             // 改名之前先把这张卡的真实身份记进 [entryOriginals]：改完以后页面上只剩「聚合 · X（N 条）」，
             // 下一轮再怎么扫也扫不出它是哪条策略，「从金太阳导入」里就永久少一条。
             if (done == null) {
@@ -2146,6 +2205,7 @@ class StrategyMergeFeature : Feature {
                 }
             }
             if (done == null && StrategyMergeTargets.write(card, StrategyMergeTargets.STG_FIELD_NAME, label)) {
+                passNameMap[card] = label
                 renamed++
                 entryLabels.add(label)
                 entryLabels.add(bare)
@@ -2154,10 +2214,26 @@ class StrategyMergeFeature : Feature {
             // 就看不见了，用户会觉得标签写错。区间型标签由 mergeTagNames 取并集。
             val want = groupTagNames(g, data)
             if (writeCardTags(card, want)) retagged++
-            // 其它成员卡收进这一张入口卡（同一张卡被两个组同时引用时只收一次）
+            // 其它成员卡收进这一张入口卡（同一张卡被两个组同时引用时只收一次）。
+            // 「这组认哪些卡」先摊成两个集合、再整页过一遍：原来是每张卡 × 每个成员逐个比，
+            // 24 成员 × 200 张卡 × 每组 × 每 800ms，就是这里最贵的一段。
+            val hideIds = HashSet<String>(g.members.size * 2)
+            val hideNames = HashSet<String>(g.members.size * 2)
+            for (m in g.members) {
+                val mId = m.stId.trim()
+                if (mId.isNotEmpty()) {
+                    hideIds.add(mId)
+                } else {
+                    val mName = m.name.trim()
+                    if (mName.isNotEmpty()) hideNames.add(mName)
+                }
+            }
             for (item in data) {
                 if (item === card) continue
-                if (groupMemberOf(g, item) != null && toHide.none { it === item }) toHide.add(item)
+                if (isMemberOfAnyGroup(item, hideIds, hideNames) && !toHideSet.containsKey(item)) {
+                    toHideSet[item] = true
+                    toHide.add(item)
+                }
             }
         }
 
@@ -2201,6 +2277,9 @@ class StrategyMergeFeature : Feature {
         val entryNames = merge.groups.filter { it.enabled }
             .mapTo(HashSet()) { entryLabelOf(it.name, it.members.size) }
         StrategyStgCatalog.publish(act, withGroupMembers(merge, published), entryNames)
+        // 本轮缓存到此为止（见 [passNames]）
+        passNames = null
+        passIds = null
     }
 
     /**
@@ -2240,16 +2319,39 @@ class StrategyMergeFeature : Feature {
         return out
     }
 
-    /** 列表页策略卡上的名称（宿主字段是 private，反射读） */
-    private fun stgNameOf(item: Any?): String? =
-        (StrategyMergeTargets.field(item, StrategyMergeTargets.STG_FIELD_NAME) as? String)?.trim()
+    /**
+     * 这一趟列表巡检缓存下来的「卡片 → 名称 / stId」（[decorateListNow] 开头建立、结尾清掉）。
+     *
+     * 为什么要它：「这张卡叫什么、是哪个策略」在一轮巡检里被问了成百上千次 —— 每组每个成员找卡一次、
+     * 每张卡对每组比对一次、借卡前的排除再一遍。每次都走跨类反射读私字段，
+     * 页面 200 张卡 × 24 个成员 × 每组、每 800ms 一轮，就是「标签一多、列表就发飘」的来源。
+     * 一轮只读一遍，按**对象身份**（不是 equals）存下来，后面全是哈希查表。
+     */
+    private var passNames: java.util.IdentityHashMap<Any, String?>? = null
+    private var passIds: java.util.IdentityHashMap<Any, String?>? = null
 
-    private fun stgIdOf(item: Any?): String? =
-        (StrategyMergeTargets.field(item, StrategyMergeTargets.STG_FIELD_ID) as? String)?.trim()
+    /** 列表页策略卡上的名称（宿主字段是 private，反射读；本轮巡检读过的直接命中缓存） */
+    private fun stgNameOf(item: Any?): String? {
+        if (item == null) return null
+        val cache = passNames
+        if (cache != null && cache.containsKey(item)) return cache[item]
+        return (StrategyMergeTargets.field(item, StrategyMergeTargets.STG_FIELD_NAME) as? String)?.trim()
+    }
 
-    /** 这张卡是组的哪个成员：成员填了 stId 按 id 认，只填名称按名称认；都不是返回 null */
-    private fun groupMemberOf(g: MergeGroup, item: Any?): MergeMember? =
-        g.members.firstOrNull { sameMember(it, item) }
+    private fun stgIdOf(item: Any?): String? {
+        if (item == null) return null
+        val cache = passIds
+        if (cache != null && cache.containsKey(item)) return cache[item]
+        return (StrategyMergeTargets.field(item, StrategyMergeTargets.STG_FIELD_ID) as? String)?.trim()
+    }
+
+    /** 这张卡是不是这些成员之一（集合口径与 [sameMember] 一致：有 stId 按 id 认，只填名称按名字认） */
+    private fun isMemberOfAnyGroup(item: Any?, ids: Set<String>, names: Set<String>): Boolean {
+        val sid = stgIdOf(item)
+        if (sid != null && ids.contains(sid)) return true
+        val nm = stgNameOf(item)
+        return nm != null && names.contains(nm)
+    }
 
     /** 这张卡是不是这个成员（同一个判据给「选入口卡」和「收成员卡」共用） */
     private fun sameMember(m: MergeMember, item: Any?): Boolean {
@@ -2452,9 +2554,19 @@ class StrategyMergeFeature : Feature {
         if (n == 0) return null
         // pct 现场：n 少于并集只数=有行读不到；minAbs/maxAbs 跨 0.1 与 10 两档=刻度混用
         GLog.d("$LOG pct 现场 n=$n/${list.size} minAbs=${String.format(Locale.ROOT, "%.4f", minAbs)} maxAbs=${String.format(Locale.ROOT, "%.4f", maxAbs)} 样本=$sample")
-        val avg = sum / n
-        if (avg > -0.005 && avg < 0.005) return "0.00%"
-        return String.format(Locale.ROOT, "%+.2f%%", avg)
+        return zdfTextOf(sum / n)
+    }
+
+    /**
+     * 平均涨跌幅 → 宿主那套文案（`+3.22%` / `-1.45%` / `0.00%`）。
+     *
+     * 抽出来是为了让 finish() 能直接用「家数与均值一趟算完」的结果写字，
+     * 不必为了一个平均把整份并集再扫一遍（见 StrategyMergeTargets.countUpDownAndAvg）。
+     */
+    private fun zdfTextOf(avg: Double?): String? {
+        val a = avg ?: return null
+        if (a > -0.005 && a < 0.005) return "0.00%"
+        return String.format(Locale.ROOT, "%+.2f%%", a)
     }
 
     /**
@@ -2763,7 +2875,13 @@ class StrategyMergeFeature : Feature {
         // 策略）的，要么是伪 id，而这一页的列表就是 donor 的股票 —— 真机症状正是「聚合组2」
         // 里冒出 One 的 100 只（日志「起点 stId=1638385366824128512：本页 100 只」之后待取 24 个）。
         val seedIsMember = group.members.any { hits(it) }
-        val targets = members.entries.filter { it.key != pageStId }.map { it.key to it.value }
+        // 取数顺序按「除最后一维以外的前缀」聚一聚：三维组展开后同前缀的成员（例如同一个市值档
+        // 下的各个量比档）排在相邻位置，宿主那边同一口径的组合连着查更可能吃到自己的缓存。
+        // 只改顺序，不改成员集合，也不改并集的排序规则（uniq 仍按首次出现保序）。
+        val targets = members.entries
+            .filter { it.key != pageStId }
+            .sortedWith(compareBy({ it.value.substringBeforeLast('×') }, { it.value }))
+            .map { it.key to it.value }
         val memberIds = members.keys.toList()
         // 头部名字与列表入口卡同口径：列表是「聚合 · 组名（N 条）」，点进来必须一模一样
         val label = buildLabel(group.name, members.size)
@@ -2850,12 +2968,19 @@ class StrategyMergeFeature : Feature {
             }
             state.runCount++
             state.running = true
+            // 带页面归属：进程里同时只有一个 running，但避让必须按页判 ——
+            // 否则 A 页聚合会把 B 页的筛选整轮挡掉（见 StrategyMergeBridge.isBusyFor）
             StrategyMergeBridge.setBusy(true)
             state.runStartedAt = now
             state.key = key
             state.adapterRef = WeakReference<Any>(adapter)
             state.env = env
             state.refreshTickMs = refreshTickMsOf(cfg.stgMergeRefreshSec)
+            // 一行能自证：出厂值改了、但包里还是旧数时，看这行就知道跑的是哪份配置
+            GLog.i(
+                "$LOG 重取间隔 ${state.refreshTickMs}ms（配置 ${cfg.stgMergeRefreshSec}s，" +
+                    "出厂 ${ConfigKeys.DEFAULT_STG_MERGE_REFRESH_SEC}s）",
+            )
             // 重取（不是首次进页面）：屏幕上已经是我们的并集，原值必须保留**第一次**抓到的那一份，
             // 否则把并集当「宿主原样」记进 originalData，退出页面时还原出来的是并集、家数也是并集的。
             val refresh = state.applied && sameContents(
@@ -3554,6 +3679,10 @@ class StrategyMergeFeature : Feature {
         /** 口径成员「第一次看到空列表」的时刻（0 = 还没看到）：两次间隔确认才按 0 只放过 */
         private var comboEmptyAt = 0L
 
+        /** 阶段计时：到位开始处理 / 重绘结束（只用于「成员之间空档」归因） */
+        private var arriveAt = 0L
+        private var paintAt = 0L
+
         /**
          * 上一帧我们自己写进宿主字段的家数。
          *
@@ -3758,6 +3887,7 @@ class StrategyMergeFeature : Feature {
             val member = queue.removeFirst()
             val memberStId = member.first
             val memberName = member.second
+
             if (memberStId.startsWith(StrategyComboCatalog.COMBO_PREFIX)) {
                 openCombo(memberStId.removePrefix(StrategyComboCatalog.COMBO_PREFIX), memberName)
                 return
@@ -3781,12 +3911,16 @@ class StrategyMergeFeature : Feature {
                 return
             }
             comboExecutor.execute {
+
+                val prepAt = System.currentTimeMillis()
                 val r = runCatching {
                     val id = comboSlot.ensure(combo)
                     comboSlot.apply(combo)
                     id
                 }
+                val prepMs = System.currentTimeMillis() - prepAt
                 mainHandler.post {
+
                     if (cancelled) return@post
                     val tmpId = r.getOrNull()
                     if (tmpId == null) {
@@ -3796,7 +3930,7 @@ class StrategyMergeFeature : Feature {
                         return@post
                     }
                     tempIds.add(tmpId)
-                    GLog.i("$LOG 口径成员 $memberName 已把临时策略 $tmpId 的标签切成本组合，交给宿主取数")
+                    GLog.i("$LOG 口径成员 $memberName 已把临时策略 $tmpId 的标签切成本组合（准备 ${prepMs}ms），交给宿主取数")
                     takeMember(tmpId, memberName)
                 }
             }
@@ -3981,6 +4115,7 @@ class StrategyMergeFeature : Feature {
                 // 没有上一轮并集可顶（本轮是冷启动第一跑）时，至少让界面**只增不减**：
                 // 宿主每换一个成员就把列表缩回那一格，用户看到的就是 12 → 73 → 12 → … 来回抽。
                 showGrowingUnion()
+                paintAt = android.os.SystemClock.uptimeMillis()
                 fetchNext()
                 return
             }
@@ -4284,6 +4419,9 @@ class StrategyMergeFeature : Feature {
         private fun finish() {
             if (cancelled) return
             cancelled = true
+            if (state.runStartedAt > 0L) {
+                GLog.i("$LOG 本轮结束：并集 ${uniq.size} 只，总耗时 ${System.currentTimeMillis() - state.runStartedAt}ms")
+            }
             // 看门狗**不在这里停**：下面「重数涨跌家数 → 写适配器 → notify → 写头部」才是
             // 主线程最重的一段（也是真机 ANR 出过事的那段），停表挪到 finally。
             // 还没删掉的临时策略在这里兜底：下面每个 return 都是「这一轮结束」，
@@ -4351,7 +4489,11 @@ class StrategyMergeFeature : Feature {
                 // ③ 缓存沿用放在最后：缓存本身可能就是上面那个偏大的累加值，不能让它盖住重数。
                 // 另：口径成员的响应里 upNum/downNum 恒为 -1（宿主只给真实策略算家数），
                 // 24 组合组收尾时累加只能拿到 0/0 —— 这也是必须走重数的原因。
-                val counted = StrategyMergeTargets.countUpDown(merged)
+                // 家数与等权涨跌幅**一趟扫完**：原先 countUpDown 数完之后，下面写头部 zdf 用的
+                // mergedZdfText 会把整份并集再扫一遍读 pct —— 并集 1000 只就是 2000 次跨类反射，
+                // 全压在主线程、且正好卡在「最后一个成员到位 → 界面写回」这一段。
+                val stats = StrategyMergeTargets.countUpDownAndAvg(merged)
+                val counted = stats?.let { it.first to it.second }
                 when (StrategyMergeTargets.countTier(merged.size, counted, sameAsCached)) {
                     StrategyMergeTargets.TIER_COUNT -> {
                         val c = counted ?: (upSum to downSum)
@@ -4380,7 +4522,7 @@ class StrategyMergeFeature : Feature {
                 state.upSum = upSum
                 state.downSum = downSum
                 // 头部「日涨跌幅」口径：并集等权平均（宿主自己算不出来，见 writeMergedZdf）
-                state.zdfText = mergedZdfText(merged)
+                state.zdfText = zdfTextOf(stats?.third)
                 if (prices.isNotEmpty()) {
                     StrategyMergeTargets.write(
                         adapter,

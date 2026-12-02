@@ -276,7 +276,7 @@ class FeatureManager(private val env: FeatureEnv) {
         stgFilterPerStrategy = false,
         stgMerge = false,
         stgMergeGroups = ConfigKeys.DEFAULT_STG_MERGE_GROUPS,
-        stgMergeRefreshSec = ConfigKeys.DEFAULT_STG_MERGE_REFRESH_SEC,
+        stgMergeRefreshSec = ConfigKeys.DEFAULT_STG_MERGE_REFRESH_SEC, // 触一下：const 默认值改动不会自动重编引用方
         stockBarEntry = false,
         stockBarItems = ConfigKeys.DEFAULT_STOCK_BAR_ITEMS,
         dockClean = false,

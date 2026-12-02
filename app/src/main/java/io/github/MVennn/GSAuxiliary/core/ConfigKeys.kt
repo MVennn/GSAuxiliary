@@ -547,8 +547,14 @@ object ConfigKeys {
      */
     const val DEFAULT_STG_MERGE_GROUPS = """{"v":1,"groups":[]}"""
 
-    /** 定格后自动重取的出厂值：180 秒（= 3 分钟，与改动前的常量一致） */
-    const val DEFAULT_STG_MERGE_REFRESH_SEC = 180
+    /**
+     * 定格后自动重取的出厂值：600 秒（= 10 分钟）。
+     *
+     * 2026-12-02 真机实测：一轮 28 个成员固定 3.4 秒、全部是宿主回合，模块自己几乎不花时间；
+     * 180 秒一档等于每 3 分钟把整组重切一遍（并伴随 28 次列表重绘、筛选整轮让路）。
+     * 这些成员行情只在宿主自己刷新本页策略时才更新，10 分钟一轮足够；要更勤或更懒都能在设置里改。
+     */
+    const val DEFAULT_STG_MERGE_REFRESH_SEC = 600
 
     /**
      * 默认关闭（功能总开关，同 [DEFAULT_ENABLED]）。

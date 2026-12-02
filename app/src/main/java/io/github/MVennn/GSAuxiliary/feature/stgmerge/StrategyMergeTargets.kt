@@ -281,8 +281,16 @@ object StrategyMergeTargets {
     /** 聚合结果缓存的有效期：超过就重算（行情变了，旧并集只数已经不可信） */
     const val SNAPSHOT_TTL_MS = 10 * 60_000L
 
-    /** 轮询间隔：够密能抓住 1~3 秒的换列表，又不至于把主线程喂满 */
-    const val POLL_INTERVAL_MS = 120L
+    /**
+     * 轮询间隔：够密能抓住 1~3 秒的换列表，又不至于把主线程喂满。
+     *
+     * 2026-12-02 真机 A/B（28 个组合成员的组）：
+     * - 120ms：单成员「请求 → 到位」120–125ms，整轮 4.2–4.8s；
+     * - 40ms：单成员 40–45ms，整轮 2.19s；
+     * - 20ms：单成员 42ms，整轮 2.15s（只剩 2%，说明宿主回合本身就 ~42ms，40ms 已贴住）。
+     * 取 40ms：比 20ms 少一半主线程空转，实测总耗时只差 2%。
+     */
+    const val POLL_INTERVAL_MS = 40L
 
     /**
      * 同一页同一组在 [RUN_WINDOW_MS] 内最多完整聚合几次。
@@ -541,6 +549,31 @@ object StrategyMergeTargets {
             if (p > 0.0) up++ else if (p < 0.0) down++
         }
         return if (got == 0) null else up to down
+    }
+
+    /**
+     * 家数与等权平均涨跌幅**一趟算完**（countUpDown 与 pctAvg 的合并版）。
+     *
+     * 为什么合并：finish() 收尾时这两件事原来各扫一遍整份并集，每行两次跨类反射读
+     * （countUpDown 一趟、mergedZdfText 再一趟）。并集 1000 只就是 2000 次字段读，
+     * 全压在主线程上、正好卡在「最后一个成员到位 → 界面写回」这一段，成员一多就把这一帧撑到肉眼可见。
+     * 合成一趟后只剩 1000 次。
+     *
+     * 判据与 countUpDown 完全一致：一行都读不到时返回 null（字段名又变了，别把 0/0 当真）。
+     */
+    fun countUpDownAndAvg(list: List<*>?): Triple<Int, Int, Double?>? {
+        if (list.isNullOrEmpty()) return null
+        var up = 0
+        var down = 0
+        var got = 0
+        var sum = 0.0
+        for (e in list) {
+            val p = pctOf(e) ?: continue
+            got++
+            sum += p
+            if (p > 0.0) up++ else if (p < 0.0) down++
+        }
+        return if (got == 0) null else Triple(up, down, sum / got)
     }
 
     /** 家数采用「按并集重数」 */

@@ -40,7 +40,7 @@ data class ConfigSnapshot(
     /** 策略合并的聚合组数据（JSON 字符串，结构见 `StrategyMergeStore`） */
     val stgMergeGroups: String,
     /** 聚合并集定格后自动重取的间隔（秒，0 = 不重取） */
-    val stgMergeRefreshSec: Int,
+    val stgMergeRefreshSec: Int, // 触一下：const 默认值改动后 Kotlin 增量编译不会自动重编引用方（2026-12-02）
     /**
      * 个股详情页底栏快捷入口的**总开关**；提哪几项见 [stockBarItems]。
      *

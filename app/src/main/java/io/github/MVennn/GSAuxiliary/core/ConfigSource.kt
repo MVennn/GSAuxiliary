@@ -53,6 +53,9 @@ class ConfigSource(private val xposed: XposedInterface) {
 
     private var prefs: SharedPreferences? = null
 
+    /** 旧出厂的重取间隔（秒）；读到这个值按新出厂值解释（remote preferences 只读，不能改存量） */
+    private val LEGACY_REFRESH_SEC = 180
+
     /* ---- 变更合流的状态（全部以 [drainLock] 或原子量为界） ---- */
 
     private val drainLock = Any()
@@ -230,6 +233,19 @@ class ConfigSource(private val xposed: XposedInterface) {
 
     private fun read(): ConfigSnapshot {
         val p = prefs ?: return ConfigSnapshot.DEFAULT
+        // 重取间隔的旧出厂值是 180s（2026-12-02 上调到 600s）。宿主侧的 remote preferences 是
+        // **只读实现**（写会抛 UnsupportedOperationException，整份配置会因此回退默认、所有功能被当成关闭），
+        // 所以这里绝不写回：只把「正好等于旧出厂值」的存量值按新出厂值来解释（读时映射）。
+        // 设置页也同步去掉了 180 这一档，避免"用户真的选了 180"被误判。
+        val rawStored = runCatching {
+            p.getInt(ConfigKeys.STG_MERGE_REFRESH_SEC, -12345)
+        }.getOrDefault(-12345)
+        val rawRefresh = if (rawStored == LEGACY_REFRESH_SEC) {
+            GLog.i("配置： 重取间隔 180s 视作旧出厂值，按 ${ConfigKeys.DEFAULT_STG_MERGE_REFRESH_SEC}s 生效")
+            ConfigKeys.DEFAULT_STG_MERGE_REFRESH_SEC
+        } else {
+            rawStored
+        }
         return try {
             ConfigSnapshot(
                 enabled = p.getBoolean(ConfigKeys.ENABLED, ConfigKeys.DEFAULT_ENABLED),
@@ -252,9 +268,8 @@ class ConfigSource(private val xposed: XposedInterface) {
                 stgMergeGroups = p.getString(
                     ConfigKeys.STG_MERGE_GROUPS, ConfigKeys.DEFAULT_STG_MERGE_GROUPS,
                 ) ?: ConfigKeys.DEFAULT_STG_MERGE_GROUPS,
-                stgMergeRefreshSec = p.getInt(
-                    ConfigKeys.STG_MERGE_REFRESH_SEC, ConfigKeys.DEFAULT_STG_MERGE_REFRESH_SEC,
-                ),
+                // 触一下：Kotlin 增量编译不会因为 const 默认值改动重编引用方，2026-12-02 实测出厂值改了但运行时仍是旧值
+                stgMergeRefreshSec = if (rawRefresh > 0) rawRefresh else ConfigKeys.DEFAULT_STG_MERGE_REFRESH_SEC,
                 stockBarEntry = p.getBoolean(ConfigKeys.STOCK_BAR_ENTRY, ConfigKeys.DEFAULT_STOCK_BAR_ENTRY),
                 stockBarItems = p.getString(ConfigKeys.STOCK_BAR_ITEMS, ConfigKeys.DEFAULT_STOCK_BAR_ITEMS)
                     ?: ConfigKeys.DEFAULT_STOCK_BAR_ITEMS,
@@ -301,8 +316,10 @@ class ConfigSource(private val xposed: XposedInterface) {
                 ) ?: ConfigKeys.DEFAULT_ZX_COPY_RULES,
             )
         } catch (t: Throwable) {
-            GLog.w("读取配置失败，使用默认值", t)
-            ConfigSnapshot.DEFAULT
+            // 读失败时保留上一份好快照，别回退成默认值 —— 默认值里聚合组是空的，
+            // 回退一次就等于把用户的组全"藏"起来（2026-12-02 踩过：写只读 prefs 抛异常 → 列表里的聚合组消失）。
+            GLog.w("读取配置失败，沿用上一份快照 ${snapshot.fingerprint}", t)
+            snapshot
         }
     }
 }
