@@ -295,6 +295,36 @@
       "value": "tab_bar"
     },
     {
+      "kind": "id",
+      "owner": "DockCleanTargets.kt",
+      "symbol": "ENTRIES",
+      "value": "cb_main_tab_home"
+    },
+    {
+      "kind": "id",
+      "owner": "DockCleanTargets.kt",
+      "symbol": "ENTRIES",
+      "value": "cb_main_tab_mine"
+    },
+    {
+      "kind": "id",
+      "owner": "DockCleanTargets.kt",
+      "symbol": "ENTRIES",
+      "value": "cb_main_tab_quotes"
+    },
+    {
+      "kind": "id",
+      "owner": "DockCleanTargets.kt",
+      "symbol": "ENTRIES",
+      "value": "cb_main_tab_trade"
+    },
+    {
+      "kind": "id",
+      "owner": "DockCleanTargets.kt",
+      "symbol": "ENTRIES",
+      "value": "cb_main_tab_zx"
+    },
+    {
       "kind": "class",
       "owner": "DockCleanTargets.kt",
       "symbol": "PAGES",
@@ -1659,6 +1689,66 @@
     {
       "kind": "id",
       "owner": "StrategyMergeTargets.kt",
+      "symbol": "STOCK_NAME_FIELDS",
+      "value": "m_name"
+    },
+    {
+      "kind": "id",
+      "owner": "StrategyMergeTargets.kt",
+      "symbol": "STOCK_NAME_FIELDS",
+      "value": "m_secuName"
+    },
+    {
+      "kind": "id",
+      "owner": "StrategyMergeTargets.kt",
+      "symbol": "STOCK_NAME_FIELDS",
+      "value": "m_stkName"
+    },
+    {
+      "kind": "id",
+      "owner": "StrategyMergeTargets.kt",
+      "symbol": "STOCK_NAME_FIELDS",
+      "value": "m_stockName"
+    },
+    {
+      "kind": "id",
+      "owner": "StrategyMergeTargets.kt",
+      "symbol": "STOCK_NAME_FIELDS",
+      "value": "m_title"
+    },
+    {
+      "kind": "id",
+      "owner": "StrategyMergeTargets.kt",
+      "symbol": "STOCK_NAME_FIELDS",
+      "value": "name"
+    },
+    {
+      "kind": "id",
+      "owner": "StrategyMergeTargets.kt",
+      "symbol": "STOCK_NAME_FIELDS",
+      "value": "secuName"
+    },
+    {
+      "kind": "id",
+      "owner": "StrategyMergeTargets.kt",
+      "symbol": "STOCK_NAME_FIELDS",
+      "value": "stkName"
+    },
+    {
+      "kind": "id",
+      "owner": "StrategyMergeTargets.kt",
+      "symbol": "STOCK_NAME_FIELDS",
+      "value": "stockName"
+    },
+    {
+      "kind": "id",
+      "owner": "StrategyMergeTargets.kt",
+      "symbol": "STOCK_NAME_FIELDS",
+      "value": "title"
+    },
+    {
+      "kind": "id",
+      "owner": "StrategyMergeTargets.kt",
       "symbol": "STOCK_PCT_FIELDS",
       "value": "changePercent"
     },
@@ -1759,6 +1849,12 @@
       "value": "m_codeAndMarket"
     },
     {
+      "kind": "id",
+      "owner": "WatchlistTargets.kt",
+      "symbol": "CHANGE_ID_CANDIDATES",
+      "value": "tv_item_stk_percent"
+    },
+    {
       "kind": "class",
       "owner": "WatchlistTargets.kt",
       "symbol": "CLS_BASE_QUICK_ADAPTER",
@@ -1817,6 +1913,48 @@
       "owner": "WatchlistTargets.kt",
       "symbol": "TARGET_ADAPTERS",
       "value": "com.guosen.quotation.adapter.aistk.AIStkAdapter"
+    },
+    {
+      "kind": "id",
+      "owner": "WatchlistTargets.kt",
+      "symbol": "ZDF_FIELDS",
+      "value": "mPercent"
+    },
+    {
+      "kind": "id",
+      "owner": "WatchlistTargets.kt",
+      "symbol": "ZDF_FIELDS",
+      "value": "mStkZdf"
+    },
+    {
+      "kind": "id",
+      "owner": "WatchlistTargets.kt",
+      "symbol": "ZDF_FIELDS",
+      "value": "m_stkPercent"
+    },
+    {
+      "kind": "id",
+      "owner": "WatchlistTargets.kt",
+      "symbol": "ZDF_FIELDS",
+      "value": "m_stkZdf"
+    },
+    {
+      "kind": "id",
+      "owner": "WatchlistTargets.kt",
+      "symbol": "ZDF_FIELDS",
+      "value": "m_zdf"
+    },
+    {
+      "kind": "id",
+      "owner": "WatchlistTargets.kt",
+      "symbol": "ZDF_FIELDS",
+      "value": "percent"
+    },
+    {
+      "kind": "id",
+      "owner": "WatchlistTargets.kt",
+      "symbol": "ZDF_FIELDS",
+      "value": "zdf"
     },
     {
       "kind": "id",

@@ -1,5 +1,5 @@
 # SECRETS —— 凭据与「什么不能进仓」
-> 占位符语义（`<REDACTED-…>` / `<REPLACE-…>` / `<YOUR-…>`）与豁免统一见跨仓文档 `F:/Project/docs/PLACEHOLDERS.md`（在本仓库外，故意不写成仓内相对链接）。
+> 占位符语义（`<REDACTED-…>` / `<REPLACE-…>` / `<YOUR-…>`）与豁免统一见跨仓文档 `~/.dsh/docs/project-shared/PLACEHOLDERS.md`（在本仓库外，故意不写成仓内相对链接）。
 
 
 > **一句话**：本仓是 **PUBLIC**，任何被 git 跟踪的内容等于已经公开。凭据只许留在本机忽略文件或
