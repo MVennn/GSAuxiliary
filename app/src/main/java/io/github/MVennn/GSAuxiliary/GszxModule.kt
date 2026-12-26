@@ -1,7 +1,10 @@
 package io.github.MVennn.GSAuxiliary
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
+import java.util.concurrent.CountDownLatch
 import io.github.MVennn.GSAuxiliary.core.ConfigSource
 import io.github.MVennn.GSAuxiliary.core.GLog
 import io.github.MVennn.GSAuxiliary.core.LogLevel
@@ -83,23 +86,51 @@ class GszxModule : XposedModule() {
     }
 
     override fun onHotReloaded(param: HotReloadedParam) {
-        // 默认实现只卸载旧钩子；这里显式卸载后再用新代码装一遍。
+        // 默认实现只卸载旧钩子；这里把所有步骤放进同一个主线程事务，旧清理完成前不装新钩子。
         GLog.i("热重载完成，重装钩子（旧钩子 ${param.oldHookHandles.size} 个）")
-
-        // 先卸自己记录的句柄（HookBag），再用框架给的列表兜底
-        featureManager?.uninstallAll()
-        param.oldHookHandles.forEach { runCatching { it.unhook() } }
-
+        val oldManager = featureManager
+        val oldConfig = configSource
         featureManager = null
-        configSource?.close()
         configSource = null
+        oldConfig?.close()
 
-        val cl = currentAppClassLoader()
-        if (cl == null) {
-            GLog.e("热重载后拿不到宿主 classLoader，跳过重装（重启目标 App 即可恢复）")
+        runHotReloadOrdered(
+            onMain = ::runOnMainSync,
+            oldTeardown = { oldManager?.uninstallAll() },
+            oldUnhook = {
+                param.oldHookHandles.forEach { runCatching { it.unhook() } }
+                GLog.i("热重载串行事务：旧实例还原与摘钩完成")
+            },
+            installNew = {
+                val cl = currentAppClassLoader()
+                if (cl == null) {
+                    GLog.e("热重载后拿不到宿主 classLoader，跳过重装（重启目标 App 即可恢复）")
+                } else {
+                    install(cl)
+                }
+            },
+        )
+    }
+
+    /** 热重载回调可能在 binder 线程：阻塞等主线程把旧 teardown、摘钩和新安装按序跑完。 */
+    private fun runOnMainSync(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
             return
         }
-        install(cl)
+        val done = CountDownLatch(1)
+        var failure: Throwable? = null
+        Handler(Looper.getMainLooper()).post {
+            try {
+                block()
+            } catch (t: Throwable) {
+                failure = t
+            } finally {
+                done.countDown()
+            }
+        }
+        done.await()
+        failure?.let { throw it }
     }
 
     // ------------------------------------------------------------ 装配

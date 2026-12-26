@@ -552,11 +552,15 @@ internal class SnapCaptureJob(
             worker.execute {
                 // SnapStorage 自己吞异常返回 null；这里再包一层，保证「无论发生什么
                 // 都要回到主线程把在途计数减掉」，否则整批永远收不了尾
-                val savedFile = runCatching {
+                val savedFile = if (!shouldStartSnapshotSave(cancelled.get())) null else runCatching {
                     SnapStorage.save(appContext, bitmap, fileName, runFolder)
                 }.getOrNull()
                 main.post {
                     inflight--
+                    if (shouldDiscardLateSnapshotSave(cancelled.get(), savedFile != null)) {
+                        savedFile?.let { SnapStorage.discard(appContext, it) }
+                        GLog.i("截图并添加：任务已取消，丢弃晚完成的保存")
+                    }
                     if (!finished) {
                         if (savedFile != null) {
                             saved++
@@ -718,3 +722,7 @@ internal class SnapCaptureJob(
         const val POOL_SIZE = 2
     }
 }
+/** 取消后不再启动保存；已经启动并晚完成的结果在主线程收尾时尽力删除。 */
+internal fun shouldStartSnapshotSave(cancelled: Boolean): Boolean = !cancelled
+
+internal fun shouldDiscardLateSnapshotSave(cancelled: Boolean, saved: Boolean): Boolean = cancelled && saved

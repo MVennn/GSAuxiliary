@@ -991,7 +991,7 @@ class StgStockFilterFeature : Feature {
         // 筛选把**成员列表**当成并集筛掉了，聚合吞进去的就是筛后子集，
         // 并集缺票、涨跌家数与日涨跌幅全跟着错。让路后下一拍（TICK_MS=500ms 的动态重算）
         // 会自己补筛，不需要额外排程。
-        if (StrategyMergeBridge.isBusy()) {
+        if (StrategyMergeBridge.isBusy(ctx)) {
             return noteApplySkip("聚合正在取数（一轮未定稿），本轮不筛")
         }
         // 聚合刚写过（计数那一步会打点）：本轮不重筛，避免「筛→写计数→聚合再写→再筛」的循环

@@ -55,6 +55,14 @@ object ZxGroupStocks {
         val timestamp: Long = System.currentTimeMillis(),
     )
 
+    /** 主线程捕获的数据：页面/视图信息已消化，后台 build 只读数据对象与已取好的兜底文本。 */
+    class Captured internal constructor(
+        val groupName: String?,
+        internal val items: List<Any?>,
+        internal val fallbackNames: Map<Int, String>,
+        internal val fallbackCodes: Map<Int, String>,
+    )
+
     /** 条目类 → 字段 id → 反射字段（失败也缓存，避免每只股票重扫继承链） */
     private class FieldAccess(val byId: Map<String, Field>)
 
@@ -76,7 +84,8 @@ object ZxGroupStocks {
         return ZxCopyGroups.keyOfHostTitle(title)
     }
 
-    fun read(activity: Activity, ids: IdCache): Snapshot? {
+    /** 主线程阶段：只拿页面/适配器/分组名并预取 item；仅名称/代码缺失时才 getView 兜底。 */
+    fun capture(activity: Activity, ids: IdCache): Captured? {
         val root = runCatching { activity.window?.decorView }.getOrNull() ?: return null
 
         val pagerId = ids.of(ZxGroupCopyTargets.PAGER_ID)
@@ -106,19 +115,54 @@ object ZxGroupStocks {
 
         val groupName = groupTitle(root, ids, pager)
         val count = adapter.count
-        if (count <= 0) return Snapshot(groupName, emptyList())
+        if (count <= 0) return Captured(groupName, emptyList(), emptyMap(), emptyMap())
 
         val nameId = ids.of(ZxGroupCopyTargets.NAME_ID)
         val codeId = ids.of(ZxGroupCopyTargets.CODE_ID)
-        val rows = ArrayList<ZxCopyRow>(count)
-        val seen = HashSet<String>(count)
-        var skipped = 0
-
+        val items = ArrayList<Any?>(count)
+        val fallbackNames = HashMap<Int, String>()
+        val fallbackCodes = HashMap<Int, String>()
+        var fallbackRows = 0
         for (i in 0 until count) {
             val item = runCatching { adapter.getItem(i) }.getOrNull()
+            items.add(item)
+            val nameMissing = formattedField(item, "name") == null
+            val codeMissing = formattedField(item, "code") == null
+            if (!nameMissing && !codeMissing) continue
+            fallbackRows++
+            val row = runCatching { adapter.getView(i, null, list) }.getOrNull()
+            if (nameMissing && nameId != 0) {
+                val text = row?.findViewById<TextView>(nameId)?.text?.toString()
+                ZxCopyFieldCatalog.byId("name")?.let { ZxCopyFieldCatalog.format(it, text) }
+                    ?.let { fallbackNames[i] = it }
+            }
+            if (codeMissing && codeId != 0) {
+                val text = row?.findViewById<TextView>(codeId)?.text?.toString()
+                ZxCopyFieldCatalog.byId("code")?.let { ZxCopyFieldCatalog.format(it, text) }
+                    ?.let { fallbackCodes[i] = it }
+            }
+        }
+        if (fallbackRows > 0) GLog.i("自选分组复制：主线程为 $fallbackRows 条取过视图兜底")
+        return Captured(groupName, items, fallbackNames, fallbackCodes)
+    }
+
+    /** 只读 item 字段的可格式化值；供 capture 判断是否还需要走主线程视图兜底。 */
+    private fun formattedField(item: Any?, id: String): String? {
+        if (item == null) return null
+        val spec = ZxCopyFieldCatalog.byId(id) ?: return null
+        val field = fieldsOf(item.javaClass).byId[id] ?: return null
+        val raw = runCatching { field.get(item) }.getOrNull() ?: return null
+        return ZxCopyFieldCatalog.format(spec, raw)
+    }
+
+    /** 后台阶段：只读已捕获的 item、已取好的视图兜底文本，不再碰 Activity/View/adapter。 */
+    fun build(captured: Captured): Snapshot {
+        val rows = ArrayList<ZxCopyRow>(captured.items.size)
+        val seen = HashSet<String>(captured.items.size)
+        var skipped = 0
+        for ((index, item) in captured.items.withIndex()) {
             val values = HashMap<String, String>(ZxCopyFieldCatalog.ALL.size)
             val sort = HashMap<String, Double>(8)
-
             if (item != null) {
                 val access = fieldsOf(item.javaClass)
                 for (spec in ZxCopyFieldCatalog.ALL) {
@@ -129,22 +173,8 @@ object ZxGroupStocks {
                     ZxCopyFieldCatalog.sortValue(spec, raw)?.let { sort[spec.id] = it }
                 }
             }
-
-            if (values["name"] == null || values["code"] == null) {
-                val row = runCatching { adapter.getView(i, null, list) }.getOrNull()
-                if (values["name"] == null && nameId != 0) {
-                    val t = row?.findViewById<TextView>(nameId)?.text?.toString()
-                    ZxCopyFieldCatalog.byId("name")?.let { spec ->
-                        ZxCopyFieldCatalog.format(spec, t)?.let { values["name"] = it }
-                    }
-                }
-                if (values["code"] == null && codeId != 0) {
-                    val t = row?.findViewById<TextView>(codeId)?.text?.toString()
-                    ZxCopyFieldCatalog.byId("code")?.let { spec ->
-                        ZxCopyFieldCatalog.format(spec, t)?.let { values["code"] = it }
-                    }
-                }
-            }
+            if (values["name"] == null) captured.fallbackNames[index]?.let { values["name"] = it }
+            if (values["code"] == null) captured.fallbackCodes[index]?.let { values["code"] = it }
 
             val code = values["code"]
             if (code.isNullOrBlank()) {
@@ -155,9 +185,14 @@ object ZxGroupStocks {
             if (!seen.add("$code.$market")) continue
             rows.add(ZxCopyRow(values, sort))
         }
-
         if (skipped > 0) GLog.w("自选分组复制：$skipped 条读不到代码，已跳过")
-        return Snapshot(groupName, rows)
+        return Snapshot(captured.groupName, rows)
+    }
+
+    /** 同步兼容入口：主线程上 capture+build（供旧调用方/测试）。菜单动作走异步的两阶段。 */
+    fun read(activity: Activity, ids: IdCache): Snapshot? {
+        val captured = capture(activity, ids) ?: return null
+        return build(captured)
     }
 
     // ------------------------------------------------------------------ 定位

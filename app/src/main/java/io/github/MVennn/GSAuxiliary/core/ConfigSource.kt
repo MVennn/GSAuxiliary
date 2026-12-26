@@ -84,9 +84,8 @@ class ConfigSource(private val xposed: XposedInterface) {
     @Volatile
     private var batchPush = false
 
-    /** [close] 之后置 true：既挡新通知，也挡已排队的那一趟 */
-    @Volatile
-    private var closed = true
+    /** 关闭、重开都换一个代次；旧 drain 的 token 之后永远不再匹配。 */
+    private val delivery = ConfigDeliveryGate()
 
     private val changeListener =
         SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -124,7 +123,7 @@ class ConfigSource(private val xposed: XposedInterface) {
                     priority = Thread.NORM_PRIORITY - 1
                 }
             }
-            closed = false
+            delivery.open()
             p.registerOnSharedPreferenceChangeListener(changeListener)
             snapshot = read()
             channel = "remote preferences"
@@ -137,7 +136,7 @@ class ConfigSource(private val xposed: XposedInterface) {
     }
 
     fun close() {
-        closed = true
+        delivery.close()
         val p = prefs
         prefs = null
         if (p != null) {
@@ -182,8 +181,10 @@ class ConfigSource(private val xposed: XposedInterface) {
 
     /** 排一趟（已有一趟在等就直接复用，不叠加） */
     private fun scheduleDrain() {
+        // 不把 drainLock 套在 gate 锁外面：避免回调线程写 prefs → 调度等待 gate 时与持 drainLock 的线程互等。
+        // close 会先把 gate 关上，再在 drainLock 内取消已排队的任务；此处错过 close 也只是多排一个到期空转。
+        if (!delivery.isOpen()) return
         synchronized(drainLock) {
-            if (closed) return
             val exec = scheduler ?: return
             val waiting = scheduled
             if (waiting != null && !waiting.isDone) return
@@ -196,31 +197,31 @@ class ConfigSource(private val xposed: XposedInterface) {
     /** 合并窗口到期：读一次、比一次、必要时回调一次 */
     private fun drain() {
         synchronized(drainLock) { scheduled = null }
-        if (closed) return
         // 消费脏标记；读的过程中新来的通知会把脏标记再置一次并重新排队
         if (!dirty.compareAndSet(true, false)) return
         if (prefs == null) return
+        val deliveryToken = delivery.begin() ?: return
 
         val merged = mergedKeys.getAndSet(0)
         val names = takeMergedNames()
         val fresh = read()
-        // read() 期间可能已经把实例关掉（热重载会 close 旧实例再 new 一个）：
-        // 此时既不该改 snapshot，也不该回调 —— 旧的 onChanged 指向已被卸载的 FeatureManager，
-        // 那一趟下去会往已 unhook 的现场写配置，还会把 GLog 级别改回去。
-        if (closed) return
-        val freshFingerprint = fresh.fingerprint
-        if (freshFingerprint == snapshot.fingerprint) {
-            GLog.d("配置变更合流 $merged 条（$names），指纹未变 $freshFingerprint")
-            return
+        // read() 期间可能已经 close 甚至 reopen：按捕获的代次在锁内交付，
+        // close 会等待正在执行的回调退出；关闭或重开后的旧回包永不改写 snapshot/回调。
+        val delivered = delivery.deliver(deliveryToken) {
+            val freshFingerprint = fresh.fingerprint
+            if (freshFingerprint == snapshot.fingerprint) {
+                GLog.d("配置变更合流 $merged 条（$names），指纹未变 $freshFingerprint")
+                return@deliver
+            }
+            snapshot = fresh
+            // 只打「哪个键变了 + 合流条数 + 指纹」，**不要整份快照**：快照里带着
+            // `aiStareQuickConfig`（方案 JSON，KB 级），改一次开关就往 512KB
+            // 的滚动日志里灌一条，历史很快被冲掉，真出问题时反而没上下文。
+            GLog.i("配置已更新（$names，合流 $merged 条）指纹=$freshFingerprint")
+            runCatching { onChanged?.invoke(fresh) }
+                .onFailure { GLog.w("配置变化回调异常", it) }
         }
-        snapshot = fresh
-        // 只打「哪个键变了 + 合流条数 + 指纹」，**不要整份快照**：快照里带着
-        // `aiStareQuickConfig`（方案 JSON，KB 级），改一次开关就往 512KB
-        // 的滚动日志里灌一条，历史很快被冲掉，真出问题时反而没上下文。
-        GLog.i("配置已更新（$names，合流 $merged 条）指纹=$freshFingerprint")
-        if (closed) return
-        runCatching { onChanged?.invoke(fresh) }
-            .onFailure { GLog.w("配置变化回调异常", it) }
+        if (!delivered) GLog.d("配置源已关闭或重开，丢弃过期 drain")
     }
 
     private companion object {

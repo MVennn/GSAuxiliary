@@ -44,6 +44,9 @@ class FeatureManager(private val env: FeatureEnv) {
 
     private val bag = HookBag()
 
+    /** 初始安装、配置触发的补装与生命周期钩子安装共用同一把锁。 */
+    private val installLock = Any()
+
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
     /** 已完成 [Feature.install] 的功能 id（installAll 与运行中补装共用） */
@@ -79,31 +82,32 @@ class FeatureManager(private val env: FeatureEnv) {
 
     /** 安装所有「当前配置下启用」的功能 */
     fun installAll() {
-        val cfg = env.config
-        var installed = 0
-        for (f in features) {
-            if (!f.isEnabled(cfg)) {
-                GLog.i("跳过功能 [${f.id}]：当前配置下未启用")
-                continue
+        synchronized(installLock) {
+            val cfg = env.config
+            val transactionMark = bag.mark()
+            val installedBefore = synchronized(installedIds) { installedIds.toHashSet() }
+            var installed = 0
+            for (f in features) {
+                if (!f.isEnabled(cfg)) {
+                    GLog.i("跳过功能 [${f.id}]：当前配置下未启用")
+                    continue
+                }
+                if (installFeature(f, "已安装")) installed++
             }
-            val mark = bag.mark()
             try {
-                f.install(env, bag)
-                synchronized(installedIds) { installedIds.add(f.id) }
-                installed++
-                GLog.i("已安装功能 [${f.id}] ${f.title}")
+                val beforeLifecycle = bag.mark()
+                hookActivityDestroy(env, bag)
+                if (!isInstallSuccessful(beforeLifecycle, bag.size)) error("Activity.onDestroy 没有挂上任何钩子")
             } catch (t: Throwable) {
-                // 半装钩子必须回滚，否则下次配置变化重装会叠成双份。
-                bag.rollbackTo(mark)
-                GLog.e("安装功能 [${f.id}] 失败${hookFailureHint(t)}", t)
+                bag.rollbackTo(transactionMark)
+                synchronized(installedIds) { installedIds.clear(); installedIds.addAll(installedBefore) }
+                GLog.e("安装事务失败：已回滚本轮全部新钩子，保留旧已装状态，下次配置变化重试", t)
+                return@synchronized
             }
+            // 只有功能钩子和生命周期钩子都成功本轮才提交指纹。
+            lastConfigFingerprint = cfg.fingerprint
+            GLog.i("功能安装完成：$installed/${features.size}，共 ${bag.size} 个钩子")
         }
-        // 记下已分发过的指纹：装完这一轮的现场就是这份配置的样子
-        lastConfigFingerprint = cfg.fingerprint
-        GLog.i("功能安装完成：$installed/${features.size}，共 ${bag.size} 个钩子")
-        // 页面销毁时的统一回收点：与功能开关无关，装了就要有，否则页面级记账只能等
-        // 关开关 / 热重载才释放（值→key 环会让弱表永远不生效）。
-        hookActivityDestroy(env, bag)
     }
 
     /**
@@ -160,33 +164,23 @@ class FeatureManager(private val env: FeatureEnv) {
      */
     fun onConfigChanged(cfg: ConfigSnapshot) {
         env.config = cfg
-        // 指纹没变就是「值一个都没动」——比如设置页一次只改了个与功能无关的键、
-        // 或 remote preferences 重复回了同一条通知。此时既没有要补装的功能，
-        // 也没有任何功能会因这趟分发改变行为，直接跳过整趟主线程分发。
-        // 新开的开关一定改指纹（22 个功能键全在指纹里），所以不会漏装。
-        if (cfg.fingerprint == lastConfigFingerprint && !hasPendingInstall(cfg)) {
-            GLog.d("配置指纹未变，跳过本轮分发")
-            return
-        }
-        lastConfigFingerprint = cfg.fingerprint
         mainHandler.post {
-            for (f in features) {
-                val newlyInstalled = f.isEnabled(cfg) &&
-                    synchronized(installedIds) { installedIds.add(f.id) }
-                if (!newlyInstalled) continue
-                val mark = bag.mark()
-                try {
-                    f.install(env, bag)
-                    GLog.i("运行中补装功能 [${f.id}] ${f.title}")
-                } catch (t: Throwable) {
-                    bag.rollbackTo(mark)
-                    synchronized(installedIds) { installedIds.remove(f.id) }
-                    GLog.e("运行中补装功能 [${f.id}] 失败${hookFailureHint(t)}", t)
+            synchronized(installLock) {
+                if (env.config !== cfg) return@synchronized
+                // 指纹没变且没有待补装功能，才跳过整趟分发（判断放进锁内，避免与 installAll 的提交竞争）。
+                if (cfg.fingerprint == lastConfigFingerprint && !hasPendingInstall(cfg)) {
+                    GLog.d("配置指纹未变，跳过本轮分发")
+                    return@synchronized
                 }
-            }
-            for (f in features) {
-                runCatching { f.onConfigChanged(env, cfg) }
-                    .onFailure { GLog.w("功能 [${f.id}] 处理配置变化失败", it) }
+                lastConfigFingerprint = cfg.fingerprint
+                for (f in features) {
+                    if (!f.isEnabled(cfg) || synchronized(installedIds) { f.id in installedIds }) continue
+                    installFeature(f, "运行中补装")
+                }
+                for (f in features) {
+                    runCatching { f.onConfigChanged(env, cfg) }
+                        .onFailure { GLog.w("功能 [${f.id}] 处理配置变化失败", it) }
+                }
             }
         }
     }
@@ -213,6 +207,27 @@ class FeatureManager(private val env: FeatureEnv) {
         is HookFailedError -> "：框架拒绝挂钩（HookFailedError）"
         is XposedFrameworkError -> "：框架实现异常（XposedFrameworkError）"
         else -> ""
+    }
+
+    /** 安装一个功能：必须至少新挂一个钩子才算成功；失败回滚，不登记 installedIds。 */
+    private fun installFeature(f: Feature, label: String): Boolean {
+        val mark = bag.mark()
+        try {
+            f.install(env, bag)
+            if (!isInstallSuccessful(mark, bag.size)) {
+                bag.rollbackTo(mark)
+                GLog.e("${label}功能 [${f.id}] 没有新挂任何钩子，视为安装失败，下次配置变化时重试")
+                return false
+            }
+            synchronized(installedIds) { installedIds.add(f.id) }
+            GLog.i("${label}功能 [${f.id}] ${f.title}")
+            return true
+        } catch (t: Throwable) {
+            // 半装钩子必须回滚，否则下次配置变化重装会叠成双份。
+            bag.rollbackTo(mark)
+            GLog.e("${label}功能 [${f.id}] 失败${hookFailureHint(t)}", t)
+            return false
+        }
     }
 
     /**
@@ -302,3 +317,6 @@ class FeatureManager(private val env: FeatureEnv) {
         zxCopyRules = ConfigKeys.DEFAULT_ZX_COPY_RULES,
     )
 }
+
+/** 安装返回正常不等于装上了：成功安装至少要新增一个钩子句柄（mark 是安装前 bag.size）。 */
+internal fun isInstallSuccessful(bagSizeBefore: Int, bagSizeAfter: Int): Boolean = bagSizeAfter > bagSizeBefore

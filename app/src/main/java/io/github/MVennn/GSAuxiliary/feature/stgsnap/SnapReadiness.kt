@@ -52,7 +52,7 @@ internal object SnapReadiness {
     /** 可见标题是否就是目标股票 */
     fun titleMatches(activity: Activity, code: String): Boolean {
         val id = titleId(activity)
-        if (id == 0) return false
+        if (id <= 0) return false
         val root = activity.window?.decorView ?: return false
         return walk(root, 0) { v ->
             if (v.id == id && v is TextView && isVisible(v)) {
@@ -147,18 +147,20 @@ internal object SnapReadiness {
 
     private fun titleId(activity: Activity): Int {
         var id = titleIdCache
-        if (id != 0) return id
+        if (id != 0) return if (id > 0) id else 0
         for (name in StgSnapAddTargets.PAGE_TITLE_ID_CANDIDATES) {
             id = runCatching {
                 activity.resources.getIdentifier(name, "id", StgSnapAddTargets.TARGET_PKG)
             }.getOrDefault(0)
-            if (id != 0) {
-                titleIdCache = id
-                return id
-            }
+            if (id != 0) break
         }
-        return 0
+        // 成功后记正 ID；本轮候选全失败也记住 -1，48ms 轮询不再逐次 getIdentifier。
+        titleIdCache = normalizeSnapTitleIdLookup(id)
+        return if (titleIdCache > 0) titleIdCache else 0
     }
+
+    /** 48ms 就绪轮询的可见性判断都在主线程串行执行，复用同一 Rect 避免每节点每次分配。 */
+    private val visibleRect = Rect()
 
     private fun nonEmpty(value: Any?): Boolean = when (value) {
         null -> false
@@ -172,8 +174,7 @@ internal object SnapReadiness {
 
     private fun isVisible(v: View): Boolean {
         if (!v.isShown) return false
-        val r = Rect()
-        return v.getGlobalVisibleRect(r) && r.width() > 0 && r.height() > 0
+        return v.getGlobalVisibleRect(visibleRect) && visibleRect.width() > 0 && visibleRect.height() > 0
     }
 
     private fun walk(view: View, depth: Int, visit: (View) -> Boolean): Boolean {
@@ -186,3 +187,6 @@ internal object SnapReadiness {
         return false
     }
 }
+
+/** 标题 ID 查找结果：0 表示未查；候选项全失败记 -1，后续轮询直接跳过资源查询。 */
+internal fun normalizeSnapTitleIdLookup(found: Int): Int = if (found != 0) found else -1

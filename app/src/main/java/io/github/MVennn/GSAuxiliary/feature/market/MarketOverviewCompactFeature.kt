@@ -64,13 +64,13 @@ class MarketOverviewCompactFeature : UiCleanFeature() {
         MarketTargets.OVERVIEW_CHART_ID_CANDIDATES +
         arrayOf(MarketTargets.OVERVIEW_CHART_AREA_ID)
 
-    /** 已经压过的图表区（幂等标记：容器还在树上就算压过了） */
-    private var lastArea: WeakReference<View>? = null
+    /** 当前处理的图表区及原始高度；切图后仍以它作为基线，不被上一次压缩结果反推 */
+    private var areaRef: WeakReference<View>? = null
+    private var areaBaseHeight = 0
+    /** 已经见过的图表 → 压缩前原始高度；ViewPatcher 恢复空表后也随之清空重来 */
+    private val chartOriginalHeight = java.util.WeakHashMap<View, Int>()
 
     override fun applyTo(env: FeatureEnv, activity: Activity): Boolean {
-        // 幂等：处理过的图表区还在树上 = 已经压过
-        if (stillAttached(lastArea?.get())) return true
-
         val root = runCatching { activity.window?.decorView }.getOrNull() ?: return true
         val ids = UiClean.idsFor(activity, MarketTargets.TARGET_PKG)
 
@@ -80,10 +80,12 @@ class MarketOverviewCompactFeature : UiCleanFeature() {
         // 只认 id：结构兜底在首轮真机测试里把首页的 AppBarLayout / 快捷入口网格 /
         // 广告图乃至 DecorView 都当成了「概览图表」，压坏了 8 个视图 —— 已删除。
         val area = findChartArea(root, ids) ?: return false
-        if (!compact(area, ids)) return false    // 还没布局出来 → 下一帧再来，别打「已处理」标记
-
-        lastArea = WeakReference(area)
-        return true
+        if (areaRef?.get() !== area || patcher.size == 0) {
+            areaRef = WeakReference(area)
+            areaBaseHeight = 0
+            chartOriginalHeight.clear()
+        }
+        return compact(area, ids)
     }
 
     // ------------------------------------------------------------------ 定位
@@ -113,6 +115,7 @@ class MarketOverviewCompactFeature : UiCleanFeature() {
     private fun compact(area: View, ids: IdCache): Boolean {
         val areaH = UiClean.heightOf(area)
         if (areaH <= 0) return false
+        if (areaBaseHeight <= 0) areaBaseHeight = areaH
 
         val charts = chartsOf(area, ids).filter { UiClean.heightOf(it) > 0 }
         if (charts.isEmpty()) {
@@ -120,22 +123,28 @@ class MarketOverviewCompactFeature : UiCleanFeature() {
             return true
         }
 
-        var saved = 0
+        var newlyScaled = 0
+        var originalVisible = 0
         for (c in charts) {
-            val before = UiClean.heightOf(c)
-            if (patcher.scaleHeight(c, MarketTargets.OVERVIEW_HEIGHT_FACTOR, "概览图表")) {
-                saved += before - (before * MarketTargets.OVERVIEW_HEIGHT_FACTOR).toInt()
+            val known = chartOriginalHeight[c]
+            val original = known ?: UiClean.heightOf(c).also { chartOriginalHeight[c] = it }
+            originalVisible += original
+            // 只在第一次见这张图时压；重复调用会从已缩小的高度再乘 factor，产生复合缩放。
+            if (known == null && patcher.scaleHeight(c, MarketTargets.OVERVIEW_HEIGHT_FACTOR, "概览图表")) {
+                newlyScaled++
             }
         }
 
-        // 图表区自身高度可能是写死的（不跟子项走），那就连着一起收：
-        // 只收「图表那一份」，比例条 / 涨跌停行保持原样，避免把字裁掉
-        val chartH = charts.sumOf { UiClean.heightOf(it) }
-        val rest = (areaH - chartH).coerceAtLeast(0)
-        val target = (chartH * MarketTargets.OVERVIEW_HEIGHT_FACTOR).toInt() + rest
-        if (target in 1 until areaH) patcher.setHeight(area, target, "概览图表区")
+        // 以第一次见到的图表区高度为基线；切到另一张图时即便宿主把新图按原高显示，
+        // 也按「当前可见图的原始高度*factor + 其余部分」重新算，不从上轮已压缩高度再减。
+        val target = overviewTargetHeight(areaBaseHeight, originalVisible, MarketTargets.OVERVIEW_HEIGHT_FACTOR)
+        if (target > 0 && target != areaH) patcher.setHeight(area, target, "概览图表区")
 
-        GLog.i("$id：概览图表区 ${areaH}px -> ${target}px（压了 ${charts.size} 张图，省 ${areaH - target}px）")
+        GLog.i("$id：概览图表区 ${areaH}px -> ${target}px（本次新压 ${newlyScaled} 张，可见 ${charts.size} 张）")
         return true
     }
 }
+
+/** 图表区目标高度 = 原始区高 − 可见图原始高度 + 可见图原始高度 × factor。 */
+internal fun overviewTargetHeight(baseArea: Int, visibleChartOriginal: Int, factor: Float): Int =
+    (baseArea - visibleChartOriginal + (visibleChartOriginal * factor).toInt()).coerceAtLeast(0)

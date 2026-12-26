@@ -43,6 +43,9 @@ internal object TypefacePlan {
     /** `Typeface.BOLD`（与 android.graphics.Typeface.BOLD 相同） */
     const val STYLE_BOLD = 1
 
+    /** `Typeface.ITALIC`（与 android.graphics.Typeface.ITALIC 相同） */
+    const val STYLE_ITALIC = 2
+
     /**
      * 这一趟该怎么处理字重。
      *
@@ -58,17 +61,15 @@ internal object TypefacePlan {
         if (wantBold) {
             // ⚠️ **只在「还没记过」且「当前不是加粗态」时记原 style** ——
             // 记晚了就记下了加粗后的那个，还原时撤不回去。
+            // 当前字重可能带 ITALIC 位（斜体/粗斜体），加粗必须 OR 上 BOLD 而不是写死 BOLD，
+            // 否则一开加粗就把宿主原有的斜体吃掉；关闭时虽然能还原，开启期间样式已不对。
+            val base = currentStyle ?: recordedStyle
+            if (base == null) return Decision.None
+            val alreadyBold = (base and STYLE_BOLD) != 0
             val shouldRecord = recordedStyle == null &&
                 currentStyle != null &&
-                currentStyle != STYLE_BOLD
-            // 当前已经是加粗态 → 不用再设
-            if (currentStyle == STYLE_BOLD) {
-                return Decision.Set(STYLE_BOLD, recordOriginal = shouldRecord)
-            }
-            // ⚠️ **既没有当前字重、也没有记过的原字重 → 什么都不知道，别瞎设** ——
-            // 设一个凭空造的字重比不加粗更糟（用户看到的是乱码样的粗体）。
-            if (currentStyle == null && recordedStyle == null) return Decision.None
-            return Decision.Set(STYLE_BOLD, recordOriginal = shouldRecord)
+                !alreadyBold
+            return Decision.Set(base or STYLE_BOLD, recordOriginal = shouldRecord)
         }
 
         // 还原：只有记过原 style 才还原

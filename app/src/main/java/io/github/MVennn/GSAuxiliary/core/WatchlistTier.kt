@@ -43,6 +43,8 @@ object WatchlistTier {
      */
     fun ofZdf(value: Any?): String? = when (value) {
         null -> null
+        // 实测热路径 zdf 就是 BigDecimal：直接 signum，不再 toString 后再 new BigDecimal。
+        is BigDecimal -> fromDecimal(value)
         is Number -> fromDecimal(decimalOf(value.toString()))
         is CharSequence -> ofText(value.toString())
         else -> runCatching { ofText(value.toString()) }.getOrNull()

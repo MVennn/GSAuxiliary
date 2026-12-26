@@ -27,17 +27,23 @@ object AiStareQuickConfigTargets {
      */
     const val PAGE_URL_PATH = "/earlywarning/setStrategy/1"
 
+    // 生产域名实测为 goldsunsh，文档同时记录过测试环境 goldsundg；只认这两个国信 H5 域名。
+    private val PRICE_PAGE_HOSTS = setOf("goldsunsh.guosen.com.cn", "goldsundg.guosen.com.cn")
+
     /**
      * 是不是价格页。
      *
-     * 光 `contains` 不够：`/setStrategy/12` 也包含 `/setStrategy/1`，所以页签号后面
-     * 必须是 URL 结束 / `?` / `#` / `/` 之一。
+     * 不能对整条 URL 做子串匹配：query/fragment 里带同一路径不代表页面是价格页。
+     * 必须同时是 https + 国信 H5 域名，且解析后的 path 是 /earlywarning/setStrategy/1；
+     * 保留原行为，允许页签号后的 `/`（如尾斜杠）。
      */
     fun isPricePage(url: String): Boolean {
-        val at = url.indexOf(PAGE_URL_PATH)
-        if (at < 0) return false
-        val next = url.getOrNull(at + PAGE_URL_PATH.length)
-        return next == null || next == '?' || next == '#' || next == '/'
+        val uri = runCatching { java.net.URI(url.trim()) }.getOrNull() ?: return false
+        if (!"https".equals(uri.scheme, ignoreCase = true)) return false
+        val host = uri.host ?: return false
+        if (PRICE_PAGE_HOSTS.none { it.equals(host, ignoreCase = true) }) return false
+        val path = uri.path ?: return false
+        return path == PAGE_URL_PATH || path.startsWith("$PAGE_URL_PATH/")
     }
 
     /**

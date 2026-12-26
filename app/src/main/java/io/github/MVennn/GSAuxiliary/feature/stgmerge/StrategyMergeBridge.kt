@@ -2,7 +2,9 @@ package io.github.MVennn.GSAuxiliary.feature.stgmerge
 
 import android.os.SystemClock
 import java.lang.ref.WeakReference
+import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.WeakHashMap
 
 /**
  * 「聚合结果」从 [StrategyMergeFeature] 流向其它功能的只读通道。
@@ -26,10 +28,10 @@ import java.util.IdentityHashMap
  *
  * ## 快照必须绑定到「算出它的那一页」
  *
- * 这个 object 是**进程级单例**：离开策略页后快照会一直留着。宿主会在多个策略页之间复用
- * 同一批 `StockInfo` 对象，只按元素身份匹配会把上一页的聚合结果套到这一页上。
- * 所以 [publish] 必须带上 owner（页面 Activity 与写回适配器的那个列表实例），
- * [mergedFor] / [keepOnly] 只认这一页，对不上就当作「没有聚合」。
+ * 这个 object 是**进程级单例**，多个已聚合的详情页可能同时存活。宿主会在多个策略页之间
+ * 复用同一批 `StockInfo` 对象，只按元素身份匹配会把上一页的聚合结果套到这一页上。
+ * 所以快照按 owner（页面 Activity）分别用弱键保存；[publish] 必须带上 owner，
+ * [mergedFor] / [keepOnly] / [clearFor] 只认这一页，对不上就当作「没有聚合」。
  *
  * ## 一律弱引用
  *
@@ -72,8 +74,12 @@ object StrategyMergeBridge {
         fun isAlive(): Boolean = mergedRef.get() != null
     }
 
+    /** 每个已聚合详情页各存一份；Activity 是弱键，页面销毁不会拖住其它页面或整份快照。 */
+    private val snapshots = Collections.synchronizedMap(WeakHashMap<Any, Snapshot>())
+
+    /** 最近一次发布的页面，仅用于兼容 snapshot()/hasSnapshot() 调试读取。 */
     @Volatile
-    private var current: Snapshot? = null
+    private var latestOwner: WeakReference<Any>? = null
 
     /**
      * 聚合侧调用：渲染成功后传并集、写回适配器的列表实例与页面；关功能 / 回滚时传 null。
@@ -89,11 +95,13 @@ object StrategyMergeBridge {
         memberStIds: List<String>,
         degraded: Boolean = false,
     ) {
-        current = if (merged.isNullOrEmpty() || source == null) {
-            null
-        } else {
-            Snapshot(merged, source, owner, pageStId, memberStIds, degraded)
+        owner ?: return
+        if (merged.isNullOrEmpty() || source == null) {
+            clearFor(owner)
+            return
         }
+        snapshots[owner] = Snapshot(merged, source, owner, pageStId, memberStIds, degraded)
+        latestOwner = WeakReference(owner)
     }
 
     /**
@@ -127,39 +135,59 @@ object StrategyMergeBridge {
      * 交替出现）。筛选此时按行数判口径，会把成员列表当成并集筛一遍，宿主再按筛后的可见行
      * 重算日涨跌幅 —— 这正是「定格数据错」的来源之一。取数期间筛选一律让路，等定稿再筛。
      */
-    @Volatile
-    private var busy = false
+    // 一个页面的一轮取数只阻塞它自己的筛选；不能用进程级单布尔：
+    // A 页在取数时 B 页结束/取消会把全局 busy 清掉，A 页筛选就误判并算错并集。
+    private val busyOwners = Collections.newSetFromMap(WeakHashMap<Any, Boolean>())
 
-    /** 聚合侧：一轮取数开始 / 结束时置位 */
-    fun setBusy(value: Boolean) {
-        busy = value
+    /** 聚合侧：某页一轮取数开始 / 结束时按 owner 记录 busy。 */
+    fun setBusy(owner: Any, value: Boolean) {
+        synchronized(busyOwners) {
+            if (value) busyOwners.add(owner) else busyOwners.remove(owner)
+        }
     }
 
-    /** 聚合一轮取数是否正在进行中 */
-    fun isBusy(): Boolean = busy
+    /** 某页是否有聚合取数正在进行（其它页的 busy 不影响本页） */
+    fun isBusy(owner: Any?): Boolean = owner != null &&
+        synchronized(busyOwners) { busyOwners.contains(owner) }
 
-    /** 清空快照（关功能 / 回滚宿主 / 页面销毁时调用） */
+    /** 关功能时清空全部页的快照；不代替各 owner 解除自己的 busy。 */
     fun clear() {
-        current = null
+        snapshots.clear()
+        latestOwner = null
         lastWriteAt = 0L
-        busy = false
     }
 
-    /** 当前是否有生效的聚合快照（并集实例已被回收也算没有） */
-    fun hasSnapshot(): Boolean = current?.isAlive() == true
+    /** 只清 [owner] 的快照，别的已聚合详情页不受影响（回滚/页面销毁时用）。 */
+    fun clearFor(owner: Any?) {
+        if (owner == null) return
+        snapshots.remove(owner)
+        if (latestOwner?.get() === owner) latestOwner = null
+    }
 
-    /** 当前快照（调试通道 / 消费侧自查用） */
-    fun snapshot(): Snapshot? = current
+    private fun snapshotFor(owner: Any?): Snapshot? {
+        if (owner == null) return null
+        val snap = snapshots[owner] ?: return null
+        return snap.takeIf { it.owner === owner && it.isAlive() }
+    }
+
+    /** 是否还有任一页的聚合快照生效（并集实例已被回收也算没有）。 */
+    fun hasSnapshot(): Boolean = snapshot() != null
+
+    /** 最近一份仍有效的快照（调试通道 / 消费侧自查用；生产消费请按 owner 查）。 */
+    fun snapshot(): Snapshot? {
+        snapshotFor(latestOwner?.get())?.let { return it }
+        synchronized(snapshots) {
+            for (snap in snapshots.values) if (snap.isAlive()) return snap
+        }
+        return null
+    }
 
     /** 这份快照是不是 [owner]（页面 Activity）算出来的 */
-    fun isFor(owner: Any?): Boolean = owner != null && current?.owner === owner
+    fun isFor(owner: Any?): Boolean = snapshotFor(owner) != null
 
-    /** 本页的聚合并集；没聚合 / 快照不属于本页返回 null */
-    fun mergedFor(owner: Any?): List<Any>? {
-        val snap = current ?: return null
-        if (owner != null && snap.owner !== owner) return null
-        return snap.merged
-    }
+    /** 本页的聚合并集；没聚合 / 快照不属于本页 / 并集已被回收返回 null */
+    fun mergedFor(owner: Any?): List<Any>? = snapshotFor(owner)?.merged
+
 
     /**
      * 从宿主手里的列表里，按聚合结果挑出该留下的条目（保序）。
@@ -167,8 +195,8 @@ object StrategyMergeBridge {
      * 消费侧（直达行情的翻页列表）拿到的是宿主复制过的一份列表，所以按「同一个实例，
      * 或内容逐项 `===` 的副本」认；对不上就返回 null，调用方按「没聚合」处理。
      */
-    fun keepOnly(source: List<*>?): List<Any>? {
-        val snap = current ?: return null
+    fun keepOnly(owner: Any?, source: List<*>?): List<Any>? {
+        val snap = snapshotFor(owner) ?: return null
         val merged = snap.merged ?: return null
         val published = snap.source ?: return null
         if (source.isNullOrEmpty()) return null

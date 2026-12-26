@@ -33,7 +33,10 @@ import java.util.Collections
 import java.util.Date
 import java.util.Locale
 import java.util.WeakHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * 功能：**自选页右上角的「编辑」按钮换成「复制」按钮**。
@@ -97,10 +100,8 @@ class ZxGroupCopyFeature : PageSyncFeature() {
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
-    /** 导出放单线程；页面销毁也不影响已经开始的落盘 */
-    private val exporter = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "gsaux-zxcopy-export").apply { isDaemon = true }
-    }
+    /** 导出放单线程；空闲线程可超时退出，热重载后旧实例不保留永久线程。 */
+    private val exporter = newIdleExportExecutor()
 
     // ------------------------------------------------------------------ 点击 / 长按
 
@@ -408,7 +409,12 @@ class ZxGroupCopyFeature : PageSyncFeature() {
     }
 
     private fun performCopy(activity: Activity, rule: ZxCopyRuleStore.Rule) {
-        val snap = readSnapshot(activity) ?: return
+        withSnapshot(activity) { performCopyWithSnapshot(activity, rule, it) }
+    }
+
+    private fun performCopyWithSnapshot(
+        activity: Activity, rule: ZxCopyRuleStore.Rule, snap: ZxGroupStocks.Snapshot,
+    ) {
         if (snap.rows.isEmpty()) {
             toast(activity, "当前分组没有股票")
             return
@@ -430,7 +436,12 @@ class ZxGroupCopyFeature : PageSyncFeature() {
     }
 
     private fun performShareText(activity: Activity, rule: ZxCopyRuleStore.Rule) {
-        val snap = readSnapshot(activity) ?: return
+        withSnapshot(activity) { performShareTextWithSnapshot(activity, rule, it) }
+    }
+
+    private fun performShareTextWithSnapshot(
+        activity: Activity, rule: ZxCopyRuleStore.Rule, snap: ZxGroupStocks.Snapshot,
+    ) {
         if (snap.rows.isEmpty()) {
             toast(activity, "当前分组没有股票")
             return
@@ -444,7 +455,12 @@ class ZxGroupCopyFeature : PageSyncFeature() {
     }
 
     private fun performImage(activity: Activity, rule: ZxCopyRuleStore.Rule) {
-        val snap = readSnapshot(activity) ?: return
+        withSnapshot(activity) { performImageWithSnapshot(activity, rule, it) }
+    }
+
+    private fun performImageWithSnapshot(
+        activity: Activity, rule: ZxCopyRuleStore.Rule, snap: ZxGroupStocks.Snapshot,
+    ) {
         if (snap.rows.isEmpty()) {
             toast(activity, "当前分组没有股票")
             return
@@ -493,7 +509,12 @@ class ZxGroupCopyFeature : PageSyncFeature() {
     }
 
     private fun performPdf(activity: Activity, rule: ZxCopyRuleStore.Rule) {
-        val snap = readSnapshot(activity) ?: return
+        withSnapshot(activity) { performPdfWithSnapshot(activity, rule, it) }
+    }
+
+    private fun performPdfWithSnapshot(
+        activity: Activity, rule: ZxCopyRuleStore.Rule, snap: ZxGroupStocks.Snapshot,
+    ) {
         if (snap.rows.isEmpty()) {
             toast(activity, "当前分组没有股票")
             return
@@ -534,11 +555,25 @@ class ZxGroupCopyFeature : PageSyncFeature() {
         ZxGroupStocks.groupKeyOf(activity, ViewIds.idsFor(activity, TargetApp.PACKAGE))
     }.getOrNull()
 
-    private fun readSnapshot(activity: Activity): ZxGroupStocks.Snapshot? {
+    /** 先主线程 capture（只碰宿主 View），再用现有 exporter 串行 build，最后回主线程展示/落剪贴板。 */
+    private fun withSnapshot(activity: Activity, onReady: (ZxGroupStocks.Snapshot) -> Unit) {
         val ids = ViewIds.idsFor(activity, TargetApp.PACKAGE)
-        val snap = ZxGroupStocks.read(activity, ids)
-        if (snap == null) toast(activity, "复制失败：找不到自选列表")
-        return snap
+        val captured = runCatching { ZxGroupStocks.capture(activity, ids) }.getOrNull()
+        if (captured == null) {
+            toast(activity, "复制失败：找不到自选列表")
+            return
+        }
+        exporter.execute {
+            val snap = runCatching { ZxGroupStocks.build(captured) }.getOrNull()
+            mainHandler.post {
+                if (activity.isFinishing || activity.isDestroyed) return@post
+                if (snap == null) {
+                    toast(activity, "读取自选列表失败")
+                    return@post
+                }
+                onReady(snap)
+            }
+        }
     }
 
     private fun metaOf(snap: ZxGroupStocks.Snapshot): ZxCopyFormat.Meta =
@@ -562,5 +597,12 @@ class ZxGroupCopyFeature : PageSyncFeature() {
             c = c.baseContext
         }
         return null
+    }
+}
+/** 串行导出线程池；0 核心 + 允许核心超时，空闲等 keepAlive 后自动回收。 */
+internal fun newIdleExportExecutor(keepAlive: Long = 30L, unit: TimeUnit = TimeUnit.SECONDS): ThreadPoolExecutor {
+    val factory = ThreadFactory { r -> Thread(r, "gsaux-zxcopy-export").apply { isDaemon = true } }
+    return ThreadPoolExecutor(0, 1, keepAlive, unit, LinkedBlockingQueue<Runnable>(), factory).apply {
+        allowCoreThreadTimeOut(true)
     }
 }

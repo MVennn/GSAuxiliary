@@ -2,6 +2,7 @@ package io.github.MVennn.GSAuxiliary.feature.watchlist
 
 import android.app.Activity
 import android.graphics.Typeface
+import java.lang.ref.WeakReference
 import android.os.Handler
 import android.os.Looper
 import android.view.View
@@ -56,14 +57,21 @@ class WatchlistFeature : Feature {
      * 新实例识别」—— tag 满足，实例内的表**不满足**，这也是删掉它的理由之一。
      */
 
+    /** 重算三档配色的轻量循环；只在可重绘页面且三档颜色不同时排。 */
+    private var tierActivity: WeakReference<Activity>? = null
+    private var tierEnv: FeatureEnv? = null
+
     /** 见过的适配器（弱引用），配置变化时用它触发列表重绘 */
     private val seenAdapters =
-        Collections.newSetFromMap(Collections.synchronizedMap(WeakHashMap<Any, Boolean>()))
+        Collections.synchronizedMap(WeakHashMap<Any, Boolean>())
 
     @Volatile private var nameIdCache = 0
 
     /** 行内涨跌幅那格的资源 id 缓存（0 = 还没解析过） */
     @Volatile private var changeIdCache = 0
+
+    /** zdf 候选字段按宿主 Class 预解析后再按行读取；热路径不再拼 "f:zdf" 并逐个查 map。 */
+    private val zdfReader = Reflect.fieldReader(*WatchlistTargets.ZDF_FIELDS)
 
     /** 策略详情页 ListView 的资源 id 缓存（0 = 还没解析过） */
     @Volatile private var listIdCache = 0
@@ -95,22 +103,39 @@ class WatchlistFeature : Feature {
         ZxWatchlist.init(env.classLoader)
 
         var hooked = 0
+        var adapterHooks = 0
 
         // 主入口：BaseQuickAdapter.getView
-        Reflect.loadClass(WatchlistTargets.CLS_BASE_QUICK_ADAPTER, env.classLoader)?.let { cls ->
-            hooked += hookGetView(env, bag, cls, "base")
-        } ?: GLog.w("找不到 ${WatchlistTargets.CLS_BASE_QUICK_ADAPTER}，主入口未挂")
+        val baseCls = Reflect.loadClass(WatchlistTargets.CLS_BASE_QUICK_ADAPTER, env.classLoader)
+        val baseHooks = baseCls?.let { hookGetView(env, bag, it, "base") } ?: 0
+        adapterHooks += baseHooks
+        hooked += baseHooks
+        if (baseCls == null) {
+            GLog.w("找不到 ${WatchlistTargets.CLS_BASE_QUICK_ADAPTER}，主入口未挂")
+        } else if (baseHooks == 0) {
+            GLog.w("${WatchlistTargets.CLS_BASE_QUICK_ADAPTER} 没有可挂的 getView")
+        }
 
         // 双保险：目标适配器若自己覆写了 getView
         for (name in WatchlistTargets.TARGET_ADAPTERS) {
-            val cls = Reflect.loadClass(name, env.classLoader) ?: continue
-            hooked += hookGetView(env, bag, cls, name.substringAfterLast('.'))
+            val cls = Reflect.loadClass(name, env.classLoader)
+            if (cls == null) {
+                GLog.w("找不到目标适配器 $name，双保险入口跳过")
+                continue
+            }
+            val n = hookGetView(env, bag, cls, name.substringAfterLast('.'))
+            if (n == 0) GLog.w("目标适配器 $name 没有可挂的 getView")
+            adapterHooks += n
+            hooked += n
         }
 
         // 回到前台时按最新配置刷新，改完设置切回 App 无需手动滚动
         hooked += hookActivityResume(env, bag)
+        hooked += hookActivityPause(env, bag)
 
-        if (hooked == 0) {
+        if (!hasWatchlistAdapterEntry(adapterHooks)) {
+            GLog.e("自选适配器入口一个都没挂上（生命周期钩子 $hooked 个仍在，但行高亮不会执行）；宿主类名可能已变")
+        } else if (hooked == 0) {
             GLog.e("没有任何钩子装上，功能不会生效（宿主类名可能已变，用 tools/probe 重新定位）")
         }
     }
@@ -190,6 +215,7 @@ class WatchlistFeature : Feature {
         observeConfig(env.config, allowRefresh = true)
 
         if (WatchlistTargets.isResumeRepaintActivity(activity.javaClass.name)) {
+            startTierTicker(env, activity)
             // 延后一帧再重绘：筛选功能的 onResume 可能晚于我们注册（钩子顺序决定），
             // 它会先清掉/重发 StgFilterBridge 的快照。同步读的话可能读到「刚被清空」
             // 的一瞬间，`isFor(live)` 为 false → 整段跳过（2026-10-21 复核）。
@@ -197,7 +223,61 @@ class WatchlistFeature : Feature {
                 if (activity.isFinishing || activity.isDestroyed) return@post
                 repaintVisibleRows(env, activity)
             }
+        } else {
+            stopTierTicker()
         }
+    }
+
+    private fun hookActivityPause(env: FeatureEnv, bag: HookBag): Int {
+        val cls = Reflect.loadClass("android.app.Activity", env.classLoader) ?: return 0
+        val methods = Reflect.methodsNamed(cls, "onPause")
+        for (m in methods) {
+            bag.add(
+                env.xposed.hook(m)
+                    .setId("watchlist:onPause")
+                    .intercept { chain ->
+                        val self = chain.thisObject
+                        if (self is Activity) runCatching { onActivityPaused(self) }
+                            .onFailure { GLog.w("onPause 处理异常", it) }
+                        chain.proceed()
+                    },
+            )
+        }
+        if (methods.isNotEmpty()) GLog.i("已挂 android.app.Activity.onPause")
+        return methods.size
+    }
+
+    private fun onActivityPaused(activity: Activity) {
+        if (tierActivity?.get() === activity) stopTierTicker()
+    }
+
+    private fun startTierTicker(env: FeatureEnv, activity: Activity) {
+        mainHandler.removeCallbacks(tierTicker)
+        tierEnv = env
+        tierActivity = WeakReference(activity)
+        if (shouldRunTierTicker(env, activity)) mainHandler.postDelayed(tierTicker, TIER_TICK_MS)
+    }
+
+    private fun stopTierTicker() {
+        tierEnv = null
+        tierActivity = null
+        mainHandler.removeCallbacks(tierTicker)
+    }
+
+    private val tierTicker = object : Runnable {
+        override fun run() {
+            val env = tierEnv ?: return
+            val activity = tierActivity?.get() ?: return
+            if (!shouldRunTierTicker(env, activity)) return
+            repaintVisibleRows(env, activity, quiet = true)
+            mainHandler.postDelayed(this, TIER_TICK_MS)
+        }
+    }
+
+    private fun shouldRunTierTicker(env: FeatureEnv, activity: Activity): Boolean {
+        if (activity.isFinishing || activity.isDestroyed) return false
+        val cfg = env.config
+        return shouldRunWatchlistTicker(cfg.enabled, WatchlistColorStore.distinctCount(cfg.watchlistColors, cfg.color))
     }
 
     /**
@@ -207,7 +287,7 @@ class WatchlistFeature : Feature {
      * 避免 `Cannot call this method while RecyclerView is computing a layout`。
      * 只是 `setTextColor`，不改布局，主线程 `onResume` 里同步做是安全的。
      */
-    private fun repaintVisibleRows(env: FeatureEnv, activity: Activity) {
+    private fun repaintVisibleRows(env: FeatureEnv, activity: Activity, quiet: Boolean = false) {
         val lvId = listViewId(activity)
         if (lvId == 0) return
         val lv = activity.findViewById<View>(lvId) as? android.widget.ListView ?: return
@@ -221,7 +301,7 @@ class WatchlistFeature : Feature {
 
         // 必须记**原适配器**：代理没有覆写 notifyDataSetChanged，它的观察者
         // 是转发到 base 的，对代理发通知等于什么都没做。
-        seenAdapters.add(base)
+        seenAdapters[base] = true
         val cfg = env.config
 
         // ListView 的 header 也占一个 adapter position，需要减掉它才能对齐数据下标
@@ -257,15 +337,16 @@ class WatchlistFeature : Feature {
                 dataPos
             }
 
-            val inWatchlist = if (needsSelfCheck(cfg) && cfg.scopeStrategy) {
-                judge(base, fullPos)
+            val item = if (needsSelfCheck(cfg) && cfg.scopeStrategy) {
+                rowItem(base, fullPos)
             } else {
-                false
+                null
             }
-            // 分档配色只在「这一行是自选、且高亮开着」时才有意义 ——
-            // 不着色的行不必再去判一档（那要多读一次数据项 / 文案）
+            val inWatchlist = judge(item, fullPos)
+            // 分档配色只在「这一行是自选、且高亮开着」时才有意义；
+            // 复用同一 item，不再为 tierOf 重新 itemAt 一次。
             val tier = if (inWatchlist && cfg.enabled) {
-                tierOf(base, fullPos, row)
+                tierOf(item, row)
             } else {
                 WatchlistTier.FLAT
             }
@@ -275,7 +356,7 @@ class WatchlistFeature : Feature {
         }
         // onResume 才跑一次，INFO 级不刷屏；筛选生效时这行能直接证明代理拆包与下标映射都走到了。
         // 先判等级再拼串（CODE-RULES §2.5）。
-        if (GLog.isInfo) {
+        if (!quiet && GLog.isInfo) {
             GLog.i(
                 "自选高亮：重绘 $painted 行（筛选=$filtered" +
                     (firstMap?.let { "，首个映射 $it" } ?: "") + "）",
@@ -330,22 +411,23 @@ class WatchlistFeature : Feature {
         val row = result as? View ?: return
         val nameTv = findNameView(row) ?: return
 
-        seenAdapters.add(adapter)
+        seenAdapters[adapter] = true
         // 只读一次 `env.config`：它是 @Volatile，读两次之间配置可能已经换了新版，
         // 那样 observeConfig 记的指纹与实际用来上色的快照就不是同一份。
         val cfg = env.config
         observeConfig(cfg, allowRefresh = true)
 
-        val inWatchlist = if (needsSelfCheck(cfg) && cfg.scopeStrategy) {
-            judge(adapter, position)
+        val item = if (needsSelfCheck(cfg) && cfg.scopeStrategy) {
+            rowItem(adapter, position)
         } else {
-            false
+            null
         }
+        val inWatchlist = judge(item, position)
 
         // 注意：关闭开关时也要显式还原原色 / 原字重，
         // 否则 RecyclerView 复用视图上残留的高亮色与加粗不会自己消失。
         val tier = if (inWatchlist && cfg.enabled) {
-            tierOf(adapter, position, row)
+            tierOf(item, row)
         } else {
             WatchlistTier.FLAT
         }
@@ -412,15 +494,14 @@ class WatchlistFeature : Feature {
      *
      * 判定本身是纯函数（`core/WatchlistTier`，有单测）：这里只负责「从哪儿取数」。
      */
-    private fun tierOf(adapter: Any, position: Int, row: View): String {
-        val item = itemAt(adapter, position)
-        if (item != null) {
-            val field = runCatching {
-                Reflect.readField(item, *WatchlistTargets.ZDF_FIELDS)
-            }.getOrNull()
-            WatchlistTier.ofZdf(field)?.let { return it }
-        }
-        return WatchlistTier.ofText(changeView(row)?.text?.toString()) ?: WatchlistTier.FLAT
+    private fun tierOf(item: Any?, row: View): String {
+        // 用户看到的是行内文案；行情原地刷新时它先变，数据项 zdf 可能仍是加载时快照。
+        // 先按可见文案判档，读不出才回退字段。
+        val shown = WatchlistTier.ofText(changeView(row)?.text?.toString())
+        if (shown != null) return shown
+        if (item == null) return WatchlistTier.FLAT
+        val field = runCatching { zdfReader.read(item) }.getOrNull()
+        return chooseWatchlistTier(shown, field)
     }
 
     /** 行内涨跌幅那格（id 解析一次即缓存；解析不到返回 null，不刷日志） */
@@ -436,10 +517,10 @@ class WatchlistFeature : Feature {
                     break
                 }
             }
-            if (id == 0) return null
+            id = markWatchlistIdLookup(id)
             changeIdCache = id
         }
-        return row.findViewById<View>(id) as? TextView
+        return watchlistIdOrNull(id)?.let { row.findViewById<View>(it) as? TextView }
     }
 
     /**
@@ -490,13 +571,22 @@ class WatchlistFeature : Feature {
         }
     }
 
-    private fun judge(adapter: Any, position: Int): Boolean {
+    /** 一次绑定只取一次宿主 item；取不到（含异常）按非自选处理。 */
+    private fun rowItem(adapter: Any, position: Int): Any? = try {
+        itemAt(adapter, position)
+    } catch (t: Throwable) {
+        GLog.w("判定失败 pos=$position", t)
+        null
+    }
+
+    private fun judge(item: Any?, position: Int): Boolean {
+        if (item == null) return false
         return try {
             // 切分交给 [ZxWatchlist]（它内部本来就要拆一次）：这里再拆一次等于每行
             // 白造两个 String。重载直接把宿主串喂进去，零分配。
             // 再套一层 [WatchlistMembership]：滚动 / 筛选时同一只股票会被反复问，
             // 缓存把「每行一次反射」降到「每次自选变化一次」。
-            WatchlistMembership.isInWatchlist(codeAndMarket(itemAt(adapter, position)))
+            WatchlistMembership.isInWatchlist(codeAndMarket(item))
         } catch (t: Throwable) {
             GLog.w("判定失败 pos=$position", t)
             false
@@ -514,7 +604,7 @@ class WatchlistFeature : Feature {
     /** 让所有见过的列表适配器重绘（延后到下一帧，避开 "computing layout" 崩溃） */
     private fun refreshLists() {
         mainHandler.post {
-            val snapshot = synchronized(seenAdapters) { seenAdapters.toList() }
+            val snapshot = snapshotAdapterKeys(seenAdapters)
             for (a in snapshot) {
                 runCatching {
                     Reflect.findMethod(a.javaClass, "notifyDataSetChanged")?.invoke(a)
@@ -587,10 +677,10 @@ class WatchlistFeature : Feature {
                     break
                 }
             }
-            if (id == 0) return null
+            id = markWatchlistIdLookup(id)
             nameIdCache = id
         }
-        return row.findViewById<View>(id) as? TextView
+        return watchlistIdOrNull(id)?.let { row.findViewById<View>(it) as? TextView }
     }
 
     /** 解析策略详情页 ListView 的资源 id（候选数组 + 缓存），失败返回 0 */
@@ -606,8 +696,9 @@ class WatchlistFeature : Feature {
                 break
             }
         }
-        if (id != 0) listIdCache = id
-        return id
+        id = markWatchlistIdLookup(id)
+        listIdCache = id
+        return if (id > 0) id else 0
     }
 
     /** 适配器的条目访问路径：按适配器类解析一次、终身复用（宿主类不会换，无需失效） */
@@ -708,3 +799,24 @@ class WatchlistFeature : Feature {
         return null
     }
 }
+/** synchronizedMap 的锁是 wrapper 本身，迭代 keys 也必须在同一把锁内。 */
+internal fun <K> snapshotAdapterKeys(map: Map<K, Boolean>): List<K> =
+    synchronized(map) { map.keys.toList() }
+
+private const val TIER_TICK_MS = 500L
+
+/** 只有启用且三档颜色确实不同才需要周期刷新，单色/关闭不排循环。 */
+internal fun shouldRunWatchlistTicker(enabled: Boolean, distinctTiers: Int): Boolean =
+    enabled && distinctTiers > 1
+
+/** 纯裁决顺序：先看可见文案，不能再回退字段。 */
+internal fun chooseWatchlistTier(shown: String?, field: Any?): String =
+    WatchlistTier.ofText(shown) ?: WatchlistTier.ofZdf(field) ?: WatchlistTier.FLAT
+
+/** 适配器入口是自选功能真正依赖的钩子；生命周期钩子装上也不能掩盖它全失败。 */
+internal fun hasWatchlistAdapterEntry(adapterHooks: Int): Boolean = adapterHooks > 0
+
+/** 资源 id 解析结果：0 表示还没查过；查过但没有候选项要记成 -1，后续行直接跳过。 */
+internal fun markWatchlistIdLookup(found: Int): Int = if (found != 0) found else -1
+
+internal fun watchlistIdOrNull(cached: Int): Int? = cached.takeIf { it > 0 }

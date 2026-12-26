@@ -83,4 +83,22 @@ class DirectQuoteIndexTest {
         )
         assertTrue(map.isEmpty())
     }
+    @Test
+    fun `fallback search maps successful sources and uses last duplicate like build`() {
+        val calls = mutableListOf<Any?>()
+        val sources = listOf<Any?>("a", "b", "a")
+        val idx = DirectQuoteIndex.findConvertedIndex(sources, "a") { item ->
+            calls.add(item)
+            item as? String
+        }
+        assertEquals(2, idx)
+        assertEquals(sources, calls, "只应扫描成功转换的原始对象")
+    }
+
+    @Test
+    fun `fallback search handles absent target and no successful sources`() {
+        assertEquals(-1, DirectQuoteIndex.findConvertedIndex(listOf<Any?>("a"), null) { it as? String })
+        assertEquals(-1, DirectQuoteIndex.findConvertedIndex(emptyList(), "a") { it as? String })
+        assertEquals(-1, DirectQuoteIndex.findConvertedIndex(listOf<Any?>("b"), "a") { it as? String })
+    }
 }

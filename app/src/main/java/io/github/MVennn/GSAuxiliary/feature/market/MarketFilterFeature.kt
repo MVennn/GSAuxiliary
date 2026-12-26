@@ -374,10 +374,10 @@ class MarketFilterFeature : UiCleanFeature() {
         val f = filters(activity)
         // 不筛方向时一行都不用动 —— 直接返回，连遍历都省掉
         if (!f.directionFiltering) {
-            if (hadHiddenRows) {
-                hadHiddenRows = false
-                restoreAllRows(rv)
-            }
+            // 不能只看当前 attached 的 child：被收起的行可能已滚出屏幕/被回收，
+            // 但 patcher 仍记着它的原值；只要本功能的 patcher 还有快照就全部恢复。
+            if (shouldRestoreDirectionRows(patcher.size, hadHiddenRows)) patcher.restoreAll()
+            hadHiddenRows = false
             return true
         }
 
@@ -449,14 +449,19 @@ class MarketFilterFeature : UiCleanFeature() {
      * 涨跌幅取不到时按「读不到涨跌幅」处理（`parsePercent(null)` = null = 平盘）。
      */
     private fun rowViews(row: View, codeId: Int, percentId: Int): RowViews? {
-        // ⚠️ **弱引用被清时要当「未命中」重新查**（2026-10-20 三次复核时发现）：
-        // 键是行视图，宿主若把行里的「代码」TextView 换掉（removeAllViews 后重新 inflate），
-        // 缓存条目**不会**失效（键还可达）→ 这一行会被**永久**判成「平盘」而收起，
-        // 而且**不会自愈**（要等行视图被回收才清）。
-        // 判「弱引用还活着」再返回，异常路径上多查一次子树，代价可忽略。
-        rowViewsCache[row]?.takeIf { it.code.get() != null }?.let { return it }
-        val codeTv = row.findViewById<TextView>(codeId) ?: return null
+        // 不能只看弱引用还活着：宿主 removeAllViews 重新 inflate 后，旧 TextView 可能仍被强持有，
+        // 只判 non-null 会继续用旧 code/旧 percent，把新行误判成平盘且永远不自愈。
+        // 每次都以当前 row 里真正找到的 TextView 为准做 identity 校验，不符就重建。
+        val codeTv = row.findViewById<TextView>(codeId)
         val pctTv = row.findViewById<TextView>(percentId)
+        if (codeTv == null) {
+            rowViewsCache.remove(row)
+            return null
+        }
+        val cached = rowViewsCache[row]
+        if (cached != null && isRowViewsCacheHit(cached.code.get(), cached.percent?.get(), codeTv, pctTv)) {
+            return cached
+        }
         val v = RowViews(WeakReference(codeTv), pctTv?.let { WeakReference(it) })
         rowViewsCache[row] = v
         return v
@@ -504,3 +509,11 @@ class MarketFilterFeature : UiCleanFeature() {
         }
     }
 }
+
+/** 只要有 patcher 快照（可能来自已离屏行）或上一轮记得隐藏过行，就必须执行全体还原。 */
+internal fun shouldRestoreDirectionRows(patcherSize: Int, hadHiddenRows: Boolean): Boolean =
+    patcherSize > 0 || hadHiddenRows
+
+/** 仅当缓存里的 code/percent 与当前行查到的对象分别是同一个时才命中（两边都缺失 percent 也算命中）。 */
+internal fun isRowViewsCacheHit(cachedCode: Any?, cachedPercent: Any?, currentCode: Any?, currentPercent: Any?): Boolean =
+    cachedCode != null && cachedCode === currentCode && cachedPercent === currentPercent

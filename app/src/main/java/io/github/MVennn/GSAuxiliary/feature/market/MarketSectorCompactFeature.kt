@@ -86,8 +86,12 @@ class MarketSectorCompactFeature : UiCleanFeature() {
             if (v != null && v.isShown && isSectorGroup(v, itemId)) return v
         }
 
+        // 不能用“子树中包含 itemId”做兜底：UiClean.find 从 root 开始 DFS，DecorView 必最先命中，
+        // 随后 compact(group) 会把整页高度压一半。兜底只认结构上确实是等宽网格的局部容器，
+        // 且绝不能把传入的 root 本身当候选。
         return UiClean.find(root) { v ->
-            v is ViewGroup && v.isShown && isSectorGroup(v, itemId)
+            val grid = v is ViewGroup && gridOf(v) != null
+            isFallbackGridCandidate(v === root, v is ViewGroup, v.isShown, grid)
         }
     }
 
@@ -156,3 +160,6 @@ class MarketSectorCompactFeature : UiCleanFeature() {
         return true
     }
 }
+/** 兜底只接受非 root、可见、且有局部等宽网格结构的 ViewGroup。 */
+internal fun isFallbackGridCandidate(isRoot: Boolean, isGroup: Boolean, isShown: Boolean, hasGrid: Boolean): Boolean =
+    !isRoot && isGroup && isShown && hasGrid

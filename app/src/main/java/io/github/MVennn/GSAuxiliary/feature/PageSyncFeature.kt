@@ -263,6 +263,9 @@ abstract class PageSyncFeature : Feature {
         /** 是否已有一次「延后同步」排队（限速时只延迟、不重复排队） */
         var deferredScan = false
 
+        /** 本次延后同步的 Runnable；detach 时从 root 上移除，prompt 不会遗留到关功能之后 */
+        var deferred: Runnable? = null
+
         /**
          * 上一次同步**真动了视图**的时刻（动作限速窗口的起点，[actionCooldownMs]）。
          *
@@ -295,6 +298,9 @@ abstract class PageSyncFeature : Feature {
 
     /** 页面 → 调度状态（见 [PageState]） */
     private val states = Collections.synchronizedMap(WeakHashMap<View, PageState>())
+
+    /** detach 时让所有已排队延时同步失效；重新 attach 也不恢复旧代次 */
+    private val deferEpoch = DeferredSyncEpoch()
 
     /** 取（必要时新建）某个页面的调度状态 */
     private fun stateOf(root: View): PageState =
@@ -516,6 +522,7 @@ abstract class PageSyncFeature : Feature {
      */
     private fun deferSync(env: FeatureEnv, activity: Activity, root: View, delayMs: Long) {
         val st = stateOf(root)
+        val epoch = deferEpoch.current()
         val queued = synchronized(states) {
             if (st.deferredScan) true else {
                 st.deferredScan = true
@@ -523,13 +530,21 @@ abstract class PageSyncFeature : Feature {
             }
         }
         if (queued) return
-        root.postDelayed({
-            synchronized(states) { st.deferredScan = false }
-            if (!switchedOn(env.config)) return@postDelayed
-            if (activity.isFinishing || activity.isDestroyed) return@postDelayed
+        val task = Runnable {
+            synchronized(states) {
+                if (!deferEpoch.isCurrent(epoch)) return@Runnable
+                st.deferredScan = false
+                st.deferred = null
+            }
+            if (!switchedOn(env.config)) return@Runnable
+            if (activity.isFinishing || activity.isDestroyed) return@Runnable
             runCatching { runSync(env, activity, root, fromLayout = true) }
                 .onFailure { GLog.w("$id：延后同步失败", it) }
-        }, delayMs)
+        }
+        synchronized(states) {
+            if (deferEpoch.isCurrent(epoch)) st.deferred = task
+        }
+        root.postDelayed(task, delayMs)
     }
 
     /** 跑一次 [sync]，记下结果 */
@@ -685,7 +700,13 @@ abstract class PageSyncFeature : Feature {
         for ((v, g) in gates) {
             runCatching { v.viewTreeObserver.removeOnPreDrawListener(g) }
         }
-        synchronized(states) { states.clear() }
+        val pending = synchronized(states) {
+            deferEpoch.invalidate()
+            val out = states.entries.mapNotNull { (root, st) -> st.deferred?.let { root to it } }
+            states.clear()
+            out
+        }
+        for ((root, task) in pending) runCatching { root.removeCallbacks(task) }
         restore()
     }
 

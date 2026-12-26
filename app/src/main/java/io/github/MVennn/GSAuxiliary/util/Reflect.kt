@@ -71,6 +71,33 @@ object Reflect {
         return null
     }
 
+    /** 多次热读同一批候选字段时，按 Class 预解析 Field 列表，后续读取不再拼槽位或走类缓存。 */
+    fun fieldReader(vararg candidates: String): FieldReader = FieldReader(arrayOf(*candidates))
+
+    class FieldReader(private val candidates: Array<String>) {
+        private val none = Any()
+        private val byClass = ConcurrentHashMap<Class<*>, Any>()
+
+        /** 语义同 [readField]：按候选顺序返回第一个非 null 的字段值。 */
+        fun read(target: Any?): Any? {
+            if (target == null) return null
+            val cls = target.javaClass
+            val fields = byClass[cls] ?: run {
+                val found = ArrayList<Field>(candidates.size)
+                for (name in candidates) findField(cls, name)?.let { found.add(it) }
+                val resolved: Any = if (found.isEmpty()) none else found
+                byClass.putIfAbsent(cls, resolved) ?: resolved
+            }
+            if (fields === none) return null
+            @Suppress("UNCHECKED_CAST")
+            for (field in fields as List<Field>) {
+                val value = runCatching { field.get(target) }.getOrNull()
+                if (value != null) return value
+            }
+            return null
+        }
+    }
+
     /** 按候选名依次取字段值，返回第一个非 null 的 */
     fun readField(target: Any, vararg candidates: String): Any? {
         for (name in candidates) {

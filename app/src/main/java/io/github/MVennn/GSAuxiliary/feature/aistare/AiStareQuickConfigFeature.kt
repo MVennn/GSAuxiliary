@@ -1,6 +1,7 @@
 package io.github.MVennn.GSAuxiliary.feature.aistare
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.os.Handler
@@ -118,6 +119,9 @@ class AiStareQuickConfigFeature : Feature {
     /** 最近一个加载过价格页的 WebView（关开关时对它调 remove；弱引用防泄漏） */
     @Volatile
     private var currentWebView: WeakReference<WebView>? = null
+
+    /** 每次点击 apply 的会话代号：新点击、换页或关闭功能后，旧回包不能继续填值保存。 */
+    private val applyGate = AiStareApplyGate()
 
     /** 宿主行情通道（构造时挂不了钩 —— 需要在 install 里挂 StockInfo 构造器） */
     private var hostSource: HostQuoteSource? = null
@@ -237,6 +241,7 @@ class AiStareQuickConfigFeature : Feature {
     // ------------------------------------------------------------ 页面注入
 
     private fun onPageFinished(env: FeatureEnv, webView: WebView, url: String) {
+        applyGate.invalidate()
         if (!isEnabled(env.config)) return
         // 只认价格页（`setStrategy/1`）：涨跌幅 / 换手率等页签还没适配取数，不注入
         if (!AiStareQuickConfigTargets.isPricePage(url)) return
@@ -298,6 +303,7 @@ class AiStareQuickConfigFeature : Feature {
     // ------------------------------------------------------------ 配置变化
 
     override fun onConfigChanged(env: FeatureEnv, cfg: ConfigSnapshot) {
+        if (!cfg.aistareQuickEnabled) applyGate.invalidate()
         val wv = currentWebView?.get() ?: return
         mainHandler.post {
             runCatching {
@@ -414,6 +420,7 @@ class AiStareQuickConfigFeature : Feature {
                     }
                     // 状态行保留 INFO，但代码要打码（防关注列表泄漏）
                     GLog.i("一键配置：开始取数 ${maskStockCode("${parsed.first}.${parsed.second}")}")
+                    val token = applyGate.begin()
 
                     // 先抓页面全文（④ DOM 通道的原料；必须在主线程调 WebView）。
                     //
@@ -425,7 +432,8 @@ class AiStareQuickConfigFeature : Feature {
                     val kicked = AtomicBoolean(false)
                     fun kick(text: String) {
                         if (!kicked.compareAndSet(false, true)) return
-                        worker.execute { applyOnWorker(wv, scheme, parsed.first, parsed.second, text) }
+                        if (!applyGate.isCurrent(token)) return
+                        worker.execute { applyOnWorker(env, wv, scheme, parsed.first, parsed.second, text, token) }
                     }
                     mainHandler.postDelayed(
                         {
@@ -532,11 +540,13 @@ class AiStareQuickConfigFeature : Feature {
     // ------------------------------------------------------------ 取数 + 计算（子线程）
 
     private fun applyOnWorker(
+        env: FeatureEnv,
         wv: WebView,
         scheme: QuickConfigStore.Scheme,
         code: String,
         market: String,
         pageText: String,
+        token: Long,
     ) {
         // 取数 / 降级 / 按需打接口都在 QuoteFetcher 里；这里只管「拿到结果就回填，
         // 拿不到就提示」，不写半截值（§3.2）
@@ -544,6 +554,10 @@ class AiStareQuickConfigFeature : Feature {
 
         mainHandler.post {
             runCatching {
+                if (!canApplyResult(env, wv, code, market, token)) {
+                    GLog.d("一键配置：取数返回时页面、开关或请求已变更，丢弃旧回填")
+                    return@post
+                }
                 if (outcome == null) {
                     // 整体放弃：不写值，弹一条原生 Toast（§3.2「取数失败不写值」）
                     nativeToast("取数失败")
@@ -556,6 +570,16 @@ class AiStareQuickConfigFeature : Feature {
                 )
             }.onFailure { GLog.w("一键配置：回填失败", it) }
         }
+    }
+
+    /** 回填前再验证一次：仍是最近一次 apply、开关还开、页面仍挂载且仍同一只股票。 */
+    private fun canApplyResult(env: FeatureEnv, wv: WebView, code: String, market: String, token: Long): Boolean {
+        if (!applyGate.isCurrent(token) || !env.config.aistareQuickEnabled) return false
+        if (!wv.isAttachedToWindow) return false
+        val url = wv.url.orEmpty()
+        if (!AiStareQuickConfigTargets.isPricePage(url)) return false
+        val current = parseStockCode(url) ?: return false
+        return current.first == code && current.second == market
     }
 
     /**
@@ -688,9 +712,7 @@ class AiStareQuickConfigFeature : Feature {
 
     /**
      * 当前处于前台的 Activity（反射 `ActivityThread.mActivities`）。
-     *
-     * 为什么不用 `webView.context`：它只给到当前这个 WebView 所在的那一个页面，
-     * 「退到个股详情页」要连续收掉好几个页面，必须能拿到实时的栈顶。
+     * 只用记录里 `!paused` 的唯一前台页，不取 map 的 values 顺序，也不把它当栈序。
      */
     private fun topActivity(): android.app.Activity? = runCatching {
         val at = Class.forName("android.app.ActivityThread")
@@ -752,7 +774,7 @@ class AiStareQuickConfigFeature : Feature {
     private fun ensureDetailOnTop(tries: Int) {
         if (tries <= 0) return
         val top = topActivity() ?: return
-        if (!top.javaClass.name.startsWith(AISTARE_PACKAGE)) return
+        if (!isAistareTop(top)) return
         runCatching { top.finish() }
         GLog.i("一键配置：栈顶仍是盯盘页面（${top.javaClass.simpleName}），再收一层")
         mainHandler.postDelayed({ ensureDetailOnTop(tries - 1) }, 350)
@@ -766,50 +788,24 @@ class AiStareQuickConfigFeature : Feature {
         mutableListOf<WeakReference<WebView>>(),
     )
 
-    /**
-     * 收掉**最上面一个详情页之上**的盯盘页面，详情页之下的原样保留。
-     *
-     * 为什么需要「栈序」：[aistareActivities] 只给「有哪些」，不给「谁在谁上面」。
-     * `ActivityThread.mActivities` 是 `android.util.ArrayMap`（插入有序），而 Activity
-     * 的插入时机就是它 onCreate attach 的时刻 —— 单个 task 里创建序≈栈序（自底向上），
-     * 拿它当栈序用足够可靠。跨 task 混入的 activity（比如别的任务里的详情页）不影响：
-     * 我们取「最后一个详情页」的索引，只 finish 它之后的盯盘页面。
-     */
-    private fun finishAistareAboveTopmostDetail() {
-        val acts = orderedActivities()
-        var lastDetail = -1
-        acts.forEachIndexed { i, a -> if (a.javaClass.name == STOCK_FRAG_CLASS) lastDetail = i }
-        if (lastDetail < 0) return
-        var finished = 0
-        for (i in lastDetail + 1 until acts.size) {
-            val a = acts[i]
-            if (!a.isFinishing && a.javaClass.name.startsWith(AISTARE_PACKAGE)) {
-                a.finish()
-                finished++
-            }
-        }
-        GLog.i("一键配置：详情页在栈中，只收其上 $finished 个盯盘页面（详情页之下的「我的盯盘」保留）")
-    }
+    /** 只收当前真正处于前台、且属于盯盘族的页；是否为详情页之上不做猜测。 */
+    private fun isAistareTop(act: Activity): Boolean =
+        !act.isFinishing && isAistareTopClassName(act.javaClass.name)
 
     /**
-     * 当前存活的 Activity，按**创建序**排列（即单 task 里的栈序）。
-     * 与 [aistareActivities] 的差别就一条：`mActivities` 的 values 顺序是插入序，
-     * 这里不排序号直接用；Activity 重建（旋转等）会重新插入，序依然正确。
+     * 收掉当前栈顶的盯盘页，之后由 [ensureDetailOnTop] 按真实栈顶逐层收。
+     *
+     * mActivities 的 ArrayMap 迭代顺序不是 Activity 栈序（也不分 task），所以这里不再用它的
+     * index 推断“详情页之上有哪些页”。顶部是 AIStare 就 finish；顶部一旦变成非 AIStare
+     * （通常是 StockFragAct 或别的用户页面）就停，绝不误关详情页之下的原页面。
      */
-    private fun orderedActivities(): List<android.app.Activity> = runCatching {
-        val at = Class.forName("android.app.ActivityThread")
-        val thread = at.getDeclaredMethod("currentActivityThread").apply { isAccessible = true }.invoke(null)
-        val f = at.getDeclaredField("mActivities").apply { isAccessible = true }
-        val map = f.get(thread) as? Map<*, *> ?: return@runCatching emptyList()
-        map.values.mapNotNull { rec ->
-            if (rec == null) return@mapNotNull null
-            val act = runCatching {
-                rec.javaClass.getDeclaredField("activity").apply { isAccessible = true }
-                    .get(rec) as? android.app.Activity
-            }.getOrNull()
-            act?.takeIf { !it.isFinishing }
-        }
-    }.getOrDefault(emptyList())
+    private fun finishAistareAboveTopmostDetail() {
+        val top = topActivity() ?: return
+        if (!isAistareTop(top)) return
+        runCatching { top.finish() }
+            .onFailure { GLog.w("一键配置：收起栈顶盯盘页失败", it) }
+        GLog.i("一键配置：收当前栈顶盯盘页（${top.javaClass.simpleName}），后续由真实栈顶轮询")
+    }
 
     /** 详情页契约（见 openStockDetail 的注释） */
     private val CLS_INTENT_STOCK_INFO = "com.guosen.android.quotes.data.IntentStockInfo"
@@ -832,3 +828,7 @@ class AiStareQuickConfigFeature : Feature {
     /** BigDecimal → JS（两位小数字符串，不科学计数） */
     private fun toPlain(v: BigDecimal): String = v.setScale(2, java.math.RoundingMode.HALF_UP).toPlainString()
 }
+
+/** 与 [AISTARE_PACKAGE] 同一前缀：判断当前栈顶 Activity 是否属于盯盘族，不需要知道它在 ArrayMap 哪个下标。 */
+internal fun isAistareTopClassName(className: String?): Boolean =
+    className != null && className.startsWith("com.guosen.quotation.aistare")

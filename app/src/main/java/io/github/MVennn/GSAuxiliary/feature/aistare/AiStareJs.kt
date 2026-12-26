@@ -332,14 +332,41 @@ internal object AiStareJs {
   function findInputs() {
     var inputs = document.querySelectorAll('input');
     var up = null, down = null;
-    for (var i = 0; i < inputs.length; i++) {
-      var t = (inputs[i].closest('div') || inputs[i]).textContent || '';
-      var ctx = inputs[i].parentElement;
-      for (var k = 0; k < 4 && ctx; k++) { t += ' ' + (ctx.textContent || ''); ctx = ctx.parentElement; }
-      if (up === null && t.indexOf('__UP_MARK__') >= 0) up = inputs[i];
-      else if (down === null && t.indexOf('__DOWN_MARK__') >= 0) down = inputs[i];
+    function dirOfMarker(t) {
+      var hasUp = (t || '').indexOf('__UP_MARK__') >= 0;
+      var hasDown = (t || '').indexOf('__DOWN_MARK__') >= 0;
+      if (hasUp === hasDown) return '';
+      return hasUp ? 'up' : 'down';
     }
-    if (up === null && inputs.length >= 2) { up = inputs[0]; down = inputs[1]; }
+    function labelOf(inp) {
+      // 局部容器只带一个方向标记时可以确定；若同时含两个，说明已爬到共享表单容器，不能拿整段文本归给该输入。
+      var d = dirOfMarker((inp.closest('div') || inp).textContent || '');
+      if (d) return d;
+      // 共享容器里按 DOM 就近原则找该 input 前面最近的标签兄弟（含向上层级的兄弟），避免固定索引碰运气。
+      var node = inp;
+      for (var depth = 0; depth < 6 && node; depth++) {
+        var sib = node.previousElementSibling;
+        while (sib) {
+          d = dirOfMarker(sib.textContent || '');
+          if (d) return d;
+          sib = sib.previousElementSibling;
+        }
+        node = node.parentElement;
+      }
+      return '';
+    }
+    for (var i = 0; i < inputs.length; i++) {
+      var dir = labelOf(inputs[i]);
+      if (dir === 'up' && up === null) up = inputs[i];
+      else if (dir === 'down' && down === null) down = inputs[i];
+    }
+    if (up === null && down === null && inputs.length >= 2) {
+      up = inputs[0]; down = inputs[1];
+    } else if (up === null) {
+      for (var j = 0; j < inputs.length; j++) if (inputs[j] !== down) { up = inputs[j]; break; }
+    } else if (down === null) {
+      for (var k = 0; k < inputs.length; k++) if (inputs[k] !== up) { down = inputs[k]; break; }
+    }
     return { up: up, down: down };
   }
 
@@ -485,7 +512,13 @@ internal object AiStareJs {
         for (var i = 0; i < all.length; i++) {
           var el = all[i];
           if (el.childElementCount !== 0) continue;
-          if ((el.textContent || '').indexOf('__MSG_SAVED_OK__') >= 0) { hit = el; break; }
+          if ((el.textContent || '').indexOf('__MSG_SAVED_OK__') < 0) continue;
+          // v-show 的成功弹窗在保存前就以 display:none 挂在 DOM 里：只看文案会把隐藏节点误当成功。
+          // getClientRects 为 0 同时覆盖自身或祖先被 display:none 隐藏的情况；再挡 hidden/透明。
+          if (el.getClientRects && el.getClientRects().length === 0) continue;
+          var savedStyle = window.getComputedStyle ? window.getComputedStyle(el) : null;
+          if (savedStyle && (savedStyle.display === 'none' || savedStyle.visibility === 'hidden' || savedStyle.opacity === '0')) continue;
+          hit = el; break;
         }
         if (hit) {
           // 连遮罩一起藏（往上找到 fixed 定位的那一层）

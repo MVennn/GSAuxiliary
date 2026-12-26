@@ -136,4 +136,28 @@ class TypefacePlanTest {
         assertTrue(!d.recordOriginal, "第二次不能再记")
         assertEquals(TypefacePlan.STYLE_NORMAL, recorded, "记的原字重应当没变")
     }
+
+    @Test
+    fun `斜体加粗保留 italic 位`() {
+        val d = decide(TypefacePlan.STYLE_ITALIC, null, wantBold = true)
+        assertIs<TypefacePlan.Decision.Set>(d)
+        assertEquals(TypefacePlan.STYLE_BOLD or TypefacePlan.STYLE_ITALIC, d.style)
+        assertTrue(d.recordOriginal)
+    }
+
+    @Test
+    fun `粗斜体再要求加粗 不误记原始字重`() {
+        val d = decide(TypefacePlan.STYLE_BOLD or TypefacePlan.STYLE_ITALIC, null, wantBold = true)
+        assertIs<TypefacePlan.Decision.Set>(d)
+        assertEquals(TypefacePlan.STYLE_BOLD or TypefacePlan.STYLE_ITALIC, d.style)
+        assertTrue(!d.recordOriginal)
+    }
+
+    @Test
+    fun `没有当前字重时用已记录斜体位`() {
+        val d = decide(null, TypefacePlan.STYLE_ITALIC, wantBold = true)
+        assertIs<TypefacePlan.Decision.Set>(d)
+        assertEquals(TypefacePlan.STYLE_BOLD or TypefacePlan.STYLE_ITALIC, d.style)
+        assertTrue(!d.recordOriginal)
+    }
 }

@@ -43,6 +43,14 @@ internal object SnapStorage {
         return appDir(context, bitmap, safeName, safeFolder)
     }
 
+    /** 取消后才落地完成的截图：删除 MediaStore uri 或 app 目录文件（尽力而为，不抛异常）。 */
+    fun discard(context: Context, saved: Saved) {
+        runCatching {
+            if (saved.uri != null) context.contentResolver.delete(saved.uri, null, null)
+            else File(saved.path).delete()
+        }.onFailure { GLog.w("截图并添加：取消后清理保存文件失败", it) }
+    }
+
     /** 只留文件名安全字符：去掉路径分隔符与上跳，压掉控制字符 */
     private fun safeSegment(raw: String): String = raw
         .replace('\\', '_')

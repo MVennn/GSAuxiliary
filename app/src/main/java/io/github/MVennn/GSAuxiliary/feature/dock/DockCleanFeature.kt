@@ -79,6 +79,9 @@ class DockCleanFeature : UiCleanFeature() {
     /** 第一次量到的整行可用宽度（加宽之后行自身会变，所以要留住原值） */
     private var refRowW = 0
 
+    /** 记基准时的父容器可用宽度；同一 row 实例转屏/分屏后靠它发现宽度基准失效 */
+    private var refContainerW = 0
+
     /**
      * 均分没收敛就让限速闸让路（见 [PageSyncFeature.needsFollowUp]）。
      *
@@ -120,9 +123,10 @@ class DockCleanFeature : UiCleanFeature() {
         }
 
         if (lastRow?.get() !== row) {
-            // 宿主重建了底栏（切页 / 转屏）：宽度和状态机都得从头量
+            // 宿主重建了底栏（切页）：宽度和状态机都得从头量；同一实例转屏由容器宽度变化检测
             lastRow = WeakReference(row)
             refRowW = 0
+            refContainerW = 0
             reflow = Reflow.TODO
             reflowFailed = false
             appliedSig = null
@@ -266,17 +270,47 @@ class DockCleanFeature : UiCleanFeature() {
     /**
      * 记下「原始行宽」。
      *
-     * 加宽整行之后 `row.width` 就不再是原值了，所以只在**第一次见到这一行**时记；
-     * 行实例换了（宿主重建底栏）重记，没藏任何格子时行宽就是屏宽、转屏也会跟上。
+     * 加宽整行之后 `row.width` 就不再是原值了，所以要留住加宽前的基准；
+     * 除了 row 实例更换，还要看父容器宽度——宿主常复用同一个 row 实例转屏/进分屏。
      */
     private fun rememberRowWidth(row: ViewGroup) {
         val w = row.width
         if (w <= 0) return
+        val containerW = rowContainerWidth(row)
         if (refRowW <= 0) {
             refRowW = w
+            refContainerW = containerW
             return
         }
-        if (reflow == Reflow.SETTLED && patcher.size == 0 && abs(w - refRowW) > refRowW / 20) refRowW = w
+        if (containerW > 0 && refContainerW <= 0) {
+            refContainerW = containerW
+            return
+        }
+        if (isDockContainerWidthChanged(refContainerW, containerW)) {
+            val old = refContainerW
+            refContainerW = containerW
+            refRowW = rescaledDockRowBaseline(refRowW, old, containerW)
+            // 上一轮可能已把整行写死成旧屏宽：退回原始布局，applyTo 随后的 sig 空档会重新藏格并重排。
+            patcher.restoreAll()
+            reflow = Reflow.TODO
+            reflowFailed = false
+            appliedSig = null
+            GLog.i("$id：底栏容器宽 ${old}px→${containerW}px，重置行宽基准 ${refRowW}px 并重排")
+            return
+        }
+        if (reflow == Reflow.SETTLED && patcher.size == 0 && abs(w - refRowW) > refRowW / 20) {
+            refRowW = w
+            refContainerW = containerW
+        }
+    }
+
+    /** 父容器扣除自身 padding 与 row 的外边距后给这一行的可用宽度；父容器还没量出来返回 0。 */
+    private fun rowContainerWidth(row: ViewGroup): Int {
+        val parent = row.parent as? View ?: return 0
+        if (parent.width <= 0) return 0
+        val lp = row.layoutParams as? ViewGroup.MarginLayoutParams
+        val margins = if (lp != null) lp.leftMargin + lp.rightMargin else 0
+        return parent.width - parent.paddingLeft - parent.paddingRight - margins
     }
 
     private fun why(key: String): String = "底栏「${DockCleanTargets.labelOf(key)}」格"
@@ -396,4 +430,14 @@ class DockCleanFeature : UiCleanFeature() {
             Reflow.SETTLED -> Unit
         }
     }
+}
+
+/** 容器可用宽度变化超过旧值 5% 才算转屏/分屏这样的真实变化，避免一两像素布局抖动反复重排。 */
+internal fun isDockContainerWidthChanged(oldWidth: Int, newWidth: Int): Boolean =
+    oldWidth > 0 && newWidth > 0 && abs(newWidth - oldWidth) > oldWidth / 20
+
+/** 容器宽度变化后按差值平移原始行宽基准，保留 row 固定外边距的差异。 */
+internal fun rescaledDockRowBaseline(oldBaseline: Int, oldContainerWidth: Int, newContainerWidth: Int): Int {
+    if (oldBaseline <= 0 || oldContainerWidth <= 0 || newContainerWidth <= 0) return oldBaseline
+    return (oldBaseline + newContainerWidth - oldContainerWidth).coerceAtLeast(1)
 }

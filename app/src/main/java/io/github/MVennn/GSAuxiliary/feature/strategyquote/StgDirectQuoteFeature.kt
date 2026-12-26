@@ -203,24 +203,24 @@ class StgDirectQuoteFeature : Feature {
         // IntentStockInfo，它的 CAM 字段并不存在，字符串匹配会 -1 → index 退回 0 → 点击第 N 只
         // 却打开第 1 只（不崩但进错股）。转换时元素就在手上，引用比对最稳。
         val converted = ArrayList<Any>()
-        // 转换时顺手记「代码.市场 → converted 下标」。converted 会因为转换失败跳过元素，
-        // 与 originalList 不等长 —— 事后拿原始下标去索引 converted 会指到另一只股票。
-        val plan = ArrayList<Pair<String?, Boolean>>()
+        // 转换失败会跳过元素，converted 与 originalList 不等长；按成功转换的原始对象
+        // 留一份引用对应，只有引用没命中的兜底才需要反射 codeAndMarket。
+        val convertedSources = ArrayList<Any?>()
         var index = -1
         if (originalList != null) {
             for (e in originalList) {
                 val isi = toIntentStockInfo(cls, e)
-                plan.add(codeAndMarket(e) to (isi != null))
                 if (isi == null) continue
                 if (index < 0 && e === clicked) index = converted.size
                 converted.add(isi)
+                convertedSources.add(e)
             }
         }
-        // 引用比对没命中（少见）→ 用同一轮转换时记下的映射查
+        // 引用比对没命中（少见）才做整表「代码.市场」反射；正常点击一次都不做。
         if (index < 0 && originalList != null) {
             val cam = codeAndMarket(clicked)
             if (cam != null) {
-                index = DirectQuoteIndex.build(plan)[cam] ?: -1
+                index = DirectQuoteIndex.findConvertedIndex(convertedSources, cam, ::codeAndMarket)
             }
         }
         if (converted.isEmpty()) {
@@ -397,5 +397,22 @@ internal object DirectQuoteIndex {
             convertedSize++
         }
         return out
+    }
+
+    /**
+     * 兜底查找时只对真正转换成功的原始对象逐项反射 codeAndMarket。
+     * duplicate code 时取最后一个（与 [build] 的 map 覆盖顺序一致），失败项不占 converted 下标。
+     */
+    fun findConvertedIndex(
+        convertedSources: List<Any?>,
+        clickedCodeAndMarket: String?,
+        codeAndMarket: (Any?) -> String?,
+    ): Int {
+        if (clickedCodeAndMarket == null) return -1
+        var found = -1
+        for (i in convertedSources.indices) {
+            if (codeAndMarket(convertedSources[i]) == clickedCodeAndMarket) found = i
+        }
+        return found
     }
 }

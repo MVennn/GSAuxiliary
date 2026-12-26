@@ -657,7 +657,10 @@ class StrategyMergeFeature : Feature {
      * 只靠 onResume 补一次不够：宿主下拉刷新 / 上拉分页会**整页重拉**策略（新对象、原生名），
      * 我们写进去的聚合入口名和合并标签当场被顶掉，用户看到的就是「一刷新聚合全没了」。
      */
-    private val listWatches = Collections.synchronizedMap(WeakHashMap<Activity, Runnable>())
+    private val listWatches = KeyedLoopScheduler<Activity>(
+        schedule = { task, delayMs -> mainHandler.postDelayed(task, delayMs) },
+        cancel = { task -> mainHandler.removeCallbacks(task) },
+    )
 
     /**
      * 我们已经写进列表页的聚合入口名（「聚合 · X（N 条）」）。
@@ -768,10 +771,10 @@ class StrategyMergeFeature : Feature {
 
     /** 页面退到后台：停掉这页的两条巡检（不新建 state，没聚合过的页面直接返回） */
     private fun pausePage(act: Activity) {
+        stopListWatch(act)
         val state = synchronized(states) { states[act] } ?: return
         val running = state.applied || state.running
         stopWatch(state)
-        stopListWatch(act)
         if (running) GLog.i("$LOG 页面退到后台，暂停巡检（${act.javaClass.simpleName}）")
     }
 
@@ -1579,7 +1582,9 @@ class StrategyMergeFeature : Feature {
                 // 看门狗永远停摆：之后既不自检头部、也不会到点重取（真机实测 20:25 定稿后
                 // 到 20:31 再没触发过，就是死在这行）。跳过一次，下一拍再来。
                 if (!state.applied) {
-                    mainHandler.postDelayed(this, WATCH_INTERVAL_MS)
+                    if (shouldRearmWatch(this, synchronized(state) { state.watch })) {
+                        mainHandler.postDelayed(this, WATCH_INTERVAL_MS)
+                    }
                     return
                 }
                 // 心跳：一分钟一行，够判断「看门狗还活着、离重取还有多久」，
@@ -1610,7 +1615,9 @@ class StrategyMergeFeature : Feature {
                         runCatching { start(e, act, null) }.onFailure { GLog.w("$LOG 重取失败", it) }
                     }
                 }
-                mainHandler.postDelayed(this, WATCH_INTERVAL_MS)
+                if (shouldRearmWatch(this, synchronized(state) { state.watch })) {
+                    mainHandler.postDelayed(this, WATCH_INTERVAL_MS)
+                }
             }
         }
         synchronized(state) { state.watch = runnable }
@@ -1920,29 +1927,18 @@ class StrategyMergeFeature : Feature {
      * 首次延迟 [LIST_DECORATE_DELAY_MS]：宿主在 onResume 之后才把策略列表填进适配器。
      */
     private fun startListWatch(env: FeatureEnv, act: Activity) {
-        val exist = synchronized(listWatches) { listWatches[act] }
-        if (exist != null) {
-            mainHandler.post(exist)
-            return
-        }
-        val runnable = object : Runnable {
-            override fun run() {
-                if (act.isFinishing || act.isDestroyed) {
-                    stopListWatch(act)
-                    return
-                }
-                runCatching { decorateListNow(env, act) }
-                    .onFailure { GLog.w("$LOG 列表页聚合入口处理失败", it) }
-                mainHandler.postDelayed(this, LIST_WATCH_INTERVAL_MS)
+        listWatches.start(act, LIST_DECORATE_DELAY_MS, LIST_WATCH_INTERVAL_MS) { a ->
+            if (a.isFinishing || a.isDestroyed) {
+                stopListWatch(a)
+                return@start
             }
+            runCatching { decorateListNow(env, a) }
+                .onFailure { GLog.w("$LOG 列表页聚合入口处理失败", it) }
         }
-        synchronized(listWatches) { listWatches[act] = runnable }
-        mainHandler.postDelayed(runnable, LIST_DECORATE_DELAY_MS)
     }
 
     private fun stopListWatch(act: Activity) {
-        val r = synchronized(listWatches) { listWatches.remove(act) }
-        if (r != null) mainHandler.removeCallbacks(r)
+        listWatches.stop(act)
     }
 
     private fun decorateListNow(env: FeatureEnv, act: Activity) {
@@ -2908,7 +2904,7 @@ class StrategyMergeFeature : Feature {
                     state.runStartedAt = 0L
                 }
                 // 卡死兜底也算这一轮结束：解除对筛选的避让
-                StrategyMergeBridge.setBusy(false)
+                StrategyMergeBridge.setBusy(act, false)
                 runCatching { stale?.cancel() }.onFailure { GLog.w("$LOG 叫停上一轮失败", it) }
             }
         }
@@ -2970,7 +2966,7 @@ class StrategyMergeFeature : Feature {
             state.running = true
             // 带页面归属：进程里同时只有一个 running，但避让必须按页判 ——
             // 否则 A 页聚合会把 B 页的筛选整轮挡掉（见 StrategyMergeBridge.isBusyFor）
-            StrategyMergeBridge.setBusy(true)
+            StrategyMergeBridge.setBusy(act, true)
             state.runStartedAt = now
             state.key = key
             state.adapterRef = WeakReference<Any>(adapter)
@@ -3017,7 +3013,7 @@ class StrategyMergeFeature : Feature {
                 state.running = false
                 state.run = null
                 state.runStartedAt = 0L
-                StrategyMergeBridge.setBusy(false)
+                StrategyMergeBridge.setBusy(act, false)
             }
             runCatching { releaseRollback(act, state) }
         }
@@ -3233,6 +3229,8 @@ class StrategyMergeFeature : Feature {
 
     /** 清记账；进程级快照只在自己这页的东西才清，别把别页的结果抹了 */
     private fun clearState(act: Activity, state: PageState) {
+        // 回滚/中止/关功能都会汇到这里：看门狗必须跟着停，否则 running=false 的旧状态每 700ms 继续空转。
+        stopWatch(state)
         // 先把排着的头部补写撤掉，再清记账 —— 顺序反了那些任务会读到已清空的 state
         val retries = synchronized(state) {
             val r = state.headerRetries
@@ -3246,8 +3244,8 @@ class StrategyMergeFeature : Feature {
         state.finishedAt = 0L
         state.run = null
         synchronized(state) { state.running = false }
-        StrategyMergeBridge.setBusy(false)
-        if (StrategyMergeBridge.isFor(act)) StrategyMergeBridge.clear()
+        StrategyMergeBridge.setBusy(act, false)
+        StrategyMergeBridge.clearFor(act)
     }
 
     // ------------------------------------------------------------------ 头部文案
@@ -3297,8 +3295,6 @@ class StrategyMergeFeature : Feature {
      * 少于并集只数就是筛选中。两边格式逐字一致，写同值互相 no-op，不会来回覆盖。
      */
     private fun writeMergedResNum(act: Activity, state: PageState, total: Int) {
-        // 打点：告诉筛选侧「聚合刚写过」，避免两边为同一个计数控件互相触发（见 StrategyMergeBridge.noteWrite）
-        StrategyMergeBridge.noteWrite()
         val cur = readResNum(act, state)
         val shown = shownStockRows(act)
         val filtered = shown != null && total > 0 && shown < total
@@ -3311,7 +3307,9 @@ class StrategyMergeFeature : Feature {
             String.format(Locale.ROOT, StrategyMergeTargets.RES_NUM_FORMAT, total) + tail
         }
         if (cur == want) return
-        if (writeResNum(act, want, state) && filtered) {
+        val written = writeResNum(act, want, state)
+        if (shouldMarkMergeWrite(cur, want, written)) StrategyMergeBridge.noteWrite()
+        if (written && filtered) {
             GLog.i("$LOG 计数 → $want（筛选中：列表 $shown 行 / 并集 $total 只）")
         }
     }
@@ -3406,8 +3404,7 @@ class StrategyMergeFeature : Feature {
         val tick = refreshTickMsOf(cfg.stgMergeRefreshSec)
         synchronized(states) { for (state in states.values) state.refreshTickMs = tick }
         if (cfg.stgMerge) return
-        val watches = synchronized(listWatches) { listWatches.keys.toList() }
-        for (a in watches) stopListWatch(a)
+        listWatches.stopAll()
         entryLabels.clear()
         val pages = synchronized(states) { states.entries.map { it.key to it.value } }
         for ((act, state) in pages) {
@@ -3425,9 +3422,8 @@ class StrategyMergeFeature : Feature {
      * 宿主已经自己在收尾了，再往上写适配器只会踩到「已经 detach 的列表」。
      */
     override fun onActivityDestroyed(activity: Activity) {
-        // 快照是进程级单例：这一页没了就该放手 —— 否则并集（几百个宿主 StockInfo）
-        // 会一直挂在单例上，直到下一次有页面 publish 才被顶掉。
-        if (StrategyMergeBridge.isFor(activity)) StrategyMergeBridge.clear()
+        // 只放掉这一页的快照；另一个仍存活的已聚合详情页要继续用自己的并集。
+        StrategyMergeBridge.clearFor(activity)
         // 筛选作用域登记跟着这页一起作废（弱键表本来也会随 Activity 回收，这里显式清一次，
         // 免得「同一页重建后先命中旧登记」）
         StockFilterScopes.forgetMergePage(activity)
@@ -3742,7 +3738,7 @@ class StrategyMergeFeature : Feature {
             cancelled = true
             state.run = null
             synchronized(state) { state.running = false }
-        StrategyMergeBridge.setBusy(false)
+        StrategyMergeBridge.setBusy(act, false)
             MainThreadStallWatchdog.stop("取消 stId=$pageStId")
             // 取消路径也是「本轮结束」：临时策略必须在这里交出去，否则实例随页面丢掉，
             // 那条 GSZtmp 策略的 id 再没人知道（宿主 10 条策略上限，会一直占着一个名额）。
@@ -4442,12 +4438,14 @@ class StrategyMergeFeature : Feature {
 
                 // 完整性闸：本轮有成员没取到（degraded），内存里却还留着一份更完整的结果 ——
                 // 继续显示上次那份，不让残缺并集盖上去。这是「一时 212 只、一时 100 多只」的止跳点。
-                if (degraded && cached != null && cached.size > uniq.size &&
+                if (shouldStampDegradedCompletion(degraded, cached?.size ?: 0, uniq.size) && cached != null &&
                     applySnapshot(act, state, model, stg, adapter, cached)
                 ) {
                     GLog.i(
                         "$LOG 本轮残缺（${uniq.size} 只，有成员没取到），保留上次的 ${cached.size} 只不覆盖",
                     )
+                    // 这一轮已经完成（只是保留缓存）；不记完成时间会让 refreshDue 永远 false、定时重取停摆。
+                    state.finishedAt = System.currentTimeMillis()
                     return
                 }
 
@@ -4658,7 +4656,7 @@ class StrategyMergeFeature : Feature {
                 MainThreadStallWatchdog.stop("轮次结束 stId=$pageStId")
                 state.run = null
                 synchronized(state) { state.running = false }
-        StrategyMergeBridge.setBusy(false)
+        StrategyMergeBridge.setBusy(act, false)
             }
         }
 
@@ -4700,3 +4698,15 @@ class StrategyMergeFeature : Feature {
         private fun isAlive(): Boolean = !act.isFinishing && !act.isDestroyed
     }
 }
+
+/** 只有文案确实不同且写入成功，才记“聚合刚写过”，供筛选侧避让。 */
+internal fun shouldMarkMergeWrite(before: String?, after: String, written: Boolean): Boolean =
+    before != after && written
+
+/** degraded 且缓存更大时才走「保旧缓存」分支。 */
+internal fun shouldStampDegradedCompletion(degraded: Boolean, cachedSize: Int, uniqueSize: Int): Boolean =
+    degraded && cachedSize > uniqueSize
+
+/** tick 结束或 applied=false 时，只有当前登记的这一个循环还允许续排；clearState/换代后绝不复活。 */
+internal fun shouldRearmWatch(candidate: Any?, registered: Any?): Boolean =
+    candidate != null && candidate === registered

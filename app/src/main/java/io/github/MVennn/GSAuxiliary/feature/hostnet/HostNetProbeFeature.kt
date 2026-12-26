@@ -9,6 +9,8 @@ import io.github.MVennn.GSAuxiliary.core.LogMask
 import io.github.MVennn.GSAuxiliary.feature.Feature
 import io.github.MVennn.GSAuxiliary.feature.FeatureEnv
 import io.github.MVennn.GSAuxiliary.util.Reflect
+import java.lang.reflect.Modifier
+import java.net.URLConnection
 
 /**
  * 宿主网络探针（**临时诊断用**）。
@@ -34,6 +36,8 @@ class HostNetProbeFeature : Feature {
     override fun isEnabled(cfg: ConfigSnapshot): Boolean = true
 
     override fun install(env: FeatureEnv, bag: HookBag) {
+        // 热重载会重新 install；上一代按流实例记下的 URL 归属不能带入新实例。
+        streamUrls.clear()
         val cls = runCatching { env.classLoader.loadClass("okhttp3.OkHttpClient") }.getOrNull()
         if (cls == null) {
             GLog.w("网络探针：宿主里没有 okhttp3.OkHttpClient，跳过")
@@ -69,11 +73,7 @@ class HostNetProbeFeature : Feature {
                     env.xposed.hook(m)
                         .setId("hostnet:openConnection")
                         .intercept { chain ->
-                            runCatching {
-                                val u = chain.thisObject.toString()
-                                pendingUrl.set(u)
-                                noteUrl(u)
-                            }
+                            runCatching { noteUrl(chain.thisObject.toString()) }
                             chain.proceed()
                         }
                 )
@@ -81,6 +81,7 @@ class HostNetProbeFeature : Feature {
             }
             GLog.i("网络探针：已挂 URL.openConnection ×" + k)
         }
+        hookStreamOutputStreams(env, bag)
         hookOutputStreamWrite(env, bag)
         // WebView 远程调试只在 debug 包里开：它会把页面全部请求与 Cookie 暴露给任何能做
         // adb forward 的进程，release 包不该带这个口子（详见 enableWebViewDebug 的 KDoc）。
@@ -170,45 +171,38 @@ class HostNetProbeFeature : Feature {
                 env.xposed.hook(m)
                     .setId("hostnet:write:" + pc)
                     .intercept { chain ->
-                        // 只有「本线程刚 openConnection 过、带着 URL」的那次写才解析；
-                        // 其余写只花一次 ThreadLocal 读（宿主每秒上千次 socket 写）。
-                        if (pendingUrl.get() != null) {
-                            runCatching {
-                                val b = chain.getArg(0) as? ByteArray
-                                if (b != null) {
-                                    val off = if (pc == 3) (chain.getArg(1) as? Int ?: 0) else 0
-                                    val len = if (pc == 3) (chain.getArg(2) as? Int ?: b.size) else b.size
-                                    if (len > 0) {
-                                        val scan = minOf(len, CAPTURE_LIMIT)
-                                        // ① **先在字节层找标记，命中才解码**。
-                                        //    旧实现不管要不要采集都先 `String(b, …)` 造一个
-                                        //    最多 16KB 的字符串：行情轮询每次请求都白造一个，
-                                        //    在 hook 里就是实打实的 GC 压力。
-                                        if (indexOfMarker(b, off, scan) >= 0) {
-                                            // 顺手把宿主的 session / 签名截下来：聚合要按标签组合
-                                            // 自己取数（宿主策略名额只有 10 个，装不下 20 个组合），
-                                            // 而这些凭据不在 shared_prefs 里，只能在请求体里捡。
-                                            val wide = String(b, off, scan, Charsets.UTF_8)
-                                            if (HostSession.capture(wide)) {
-                                                GLog.i("网络探针：已回填宿主会话 " + HostSession.describe())
+                        // 按 OutputStream 实例归属 URL：同线程另一条流（GET 后的普通写入）不会再被误认。
+                        val stream = chain.thisObject
+                        val url = streamUrls.urlFor(stream)
+                        if (url != null) {
+                            try {
+                                runCatching {
+                                    val b = chain.getArg(0) as? ByteArray
+                                    if (b != null) {
+                                        val off = if (pc == 3) (chain.getArg(1) as? Int ?: 0) else 0
+                                        val len = if (pc == 3) (chain.getArg(2) as? Int ?: b.size) else b.size
+                                        if (len > 0) {
+                                            val scan = minOf(len, CAPTURE_LIMIT)
+                                            if (indexOfMarker(b, off, scan) >= 0) {
+                                                val wide = String(b, off, scan, Charsets.UTF_8)
+                                                if (HostSession.capture(wide)) {
+                                                    GLog.i("网络探针：已回填宿主会话 " + HostSession.describe())
+                                                }
+                                            }
+                                            if (GLog.isDebug) {
+                                                val text = String(b, off, minOf(len, BODY_LIMIT), Charsets.UTF_8)
+                                                GLog.d(
+                                                    "网络探针 BODY → " + LogMask.secrets(url) +
+                                                        "\n  " + LogMask.secrets(text)
+                                                )
                                             }
                                         }
-                                        // ② 明文正文只给 DEBUG 级（默认 INFO），并且脱敏：
-                                        //    旧实现在 INFO 打完整请求体，session / 签名就跟着
-                                        //    进了 512KB 滚动日志，还能被「导出日志」拷走。
-                                        if (GLog.isDebug) {
-                                            val text = String(b, off, minOf(len, BODY_LIMIT), Charsets.UTF_8)
-                                            GLog.d(
-                                                "网络探针 BODY → " + LogMask.secrets(pendingUrl.get()) +
-                                                    "\n  " + LogMask.secrets(text)
-                                            )
-                                        }
                                     }
-                                }
-                                // ③ 无论上面成功与否都摘掉 URL（旧实现只在成功分支 remove，
-                                //    b == null / len <= 0 时它会留在 ThreadLocal 里）。
-                            }.onFailure { GLog.w("网络探针：读请求体失败", it) }
-                            pendingUrl.remove()
+                                }.onFailure { GLog.w("网络探针：读请求体失败", it) }
+                            } finally {
+                                // 沿用探针「只认该请求紧接着的那一次写」：写完即解绑，后续分片不再反复解码。
+                                streamUrls.forget(stream)
+                            }
                         }
                         chain.proceed()
                     }
@@ -218,8 +212,48 @@ class HostNetProbeFeature : Feature {
         GLog.i("网络探针：已挂 OutputStream.write ×" + n)
     }
 
-    /** 当前线程刚打开的连接 URL（只有紧接着的那一次写算它的 body） */
-    private val pendingUrl = ThreadLocal<String?>()
+    /**
+     * 这些连接实现会覆写 getOutputStream，只挂 URLConnection 基类接不到；
+     * 在 install 里按宿主实际使用的 Android HttpURLConnection 实现预挂，
+     * 拿到返回的流后把本次请求 URL 记在流实例上，写钩子只认这个实例。
+     *
+     * 不在运行时补挂：安装/卸载是串行事务，预挂后所有句柄都在同一 HookBag，热重载能一次摘净。
+     */
+    private fun hookStreamOutputStreams(env: FeatureEnv, bag: HookBag) {
+        val classNames = listOf(
+            "com.android.okhttp.internal.huc.HttpsURLConnectionImpl",
+            "com.android.okhttp.internal.huc.DelegatingHttpsURLConnection",
+            "com.android.okhttp.internal.huc.HttpURLConnectionImpl",
+            "java.net.URLConnection",
+            "sun.net.www.protocol.http.HttpURLConnection",
+            "sun.net.www.protocol.https.HttpsURLConnectionImpl",
+        )
+        var n = 0
+        for (name in classNames) {
+            val cls = runCatching { Class.forName(name) }.getOrNull() ?: continue
+            val m = runCatching { cls.getDeclaredMethod("getOutputStream") }.getOrNull() ?: continue
+            if (Modifier.isAbstract(m.modifiers) || Modifier.isStatic(m.modifiers)) continue
+            bag.add(
+                env.xposed.hook(m)
+                    .setId("hostnet:getOutputStream:" + name)
+                    .intercept { chain ->
+                        val out = chain.proceed()
+                        if (out != null) {
+                            val url = runCatching {
+                                (chain.thisObject as? URLConnection)?.url?.toString()
+                            }.getOrNull()
+                            if (url != null) streamUrls.associate(out, url)
+                        }
+                        out
+                    }
+            )
+            n++
+        }
+        GLog.i("网络探针：已挂 URLConnection.getOutputStream ×" + n)
+    }
+
+    /** URL 归属按 OutputStream 实例记录，键弱引用；区别于旧 ThreadLocal 的线程级串扰。 */
+    private val streamUrls = StreamUrlRegistry()
 
     /** URL 去重，只留每个 host+path 的第一条，避免行情轮询刷屏 */
     private fun noteUrl(url: String) {

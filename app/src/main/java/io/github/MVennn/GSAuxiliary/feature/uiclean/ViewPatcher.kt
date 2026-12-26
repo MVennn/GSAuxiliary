@@ -52,8 +52,8 @@ class ViewPatcher(private val tag: String) {
 
     private val snapshots = Collections.synchronizedMap(WeakHashMap<View, Snapshot>())
 
-    /** 被 [moveToEnd] 挪过位的视图 → 原来的序号 */
-    private val orders = Collections.synchronizedMap(WeakHashMap<View, Int>())
+    /** 被 [moveToEnd] 挪过位的视图（含移动先后，还原要按反序） */
+    private val orders = MoveOrderLog<View>()
 
     /** 已记账的改动处数（日志用） */
     val size: Int get() = synchronized(snapshots) { snapshots.size }
@@ -207,7 +207,7 @@ class ViewPatcher(private val tag: String) {
         val parent = v.parent as? ViewGroup ?: return false
         val from = parent.indexOfChild(v)
         if (from < 0 || from == parent.childCount - 1) return false
-        if (synchronized(orders) { orders.getOrPut(v) { from } } != from) return false
+        if (orders.record(v, from) != from) return false
         runCatching {
             parent.removeView(v)
             parent.addView(v)
@@ -245,11 +245,8 @@ class ViewPatcher(private val tag: String) {
 
     /** 把挪过位的视图挪回原位置；返回 true = 真的挪过 */
     private fun restoreOrder(): Boolean {
-        val entries = synchronized(orders) {
-            val list = orders.entries.toList()
-            orders.clear()
-            list
-        }
+        // 必须按移动时间的反序放回：后移的先插回，前面记录的原下标才重新成立。
+        val entries = orders.drainReversed()
         for ((v, index) in entries) {
             val parent = v.parent as? ViewGroup ?: continue
             runCatching {
