@@ -5,6 +5,61 @@
 
 ---
 
+## [4.1.2] — 2026-12-26
+
+> 本轮按国信金太阳 8.9.0 的稳定性/性能审查逐项收口：没有新增、删除或改变功能入口，按 `docs/VERSIONING.md` §1 进补丁版本。
+
+### 更新、安装与页面生命周期
+
+- 热重载顺序：`GszxModule.onHotReloaded` 把旧现场 teardown → 摘钩 → 重新安装放进同一个主线程同步事务，binder 回调等它结束，不再让旧清理跑到新安装之后。
+- 配置回调竞态：`ConfigSource` 增加 `ConfigDeliveryGate`，close/open 递增 generation，关闭时等待已经进入的回调退出；重载后的旧配置回调不能覆盖新状态。
+- 延时同步：`PageSyncFeature` 记下待执行的 delayed runnable，detach 用 `DeferredSyncEpoch` 使旧任务失效并 removeCallbacks，旧页面回调不再改新页面。
+- 安装成功判定：`FeatureManager.installFeature` 要求本次至少新增一个钩子，否则回滚并明确报 E，不登记 installedIds；配置变化后仍可重试。
+- 安装事务：初始安装、运行中补装共用 `installLock`，`onConfigChanged` 的指纹提交移入锁内；`Activity.onDestroy` 钩子纳入安装事务，任一步失败回滚全部钩子并恢复 installedIds。
+
+### 策略聚合 / 我的策略
+
+- 列表巡检叠加：改用 `KeyedLoopScheduler<Activity>` 保持每页唯一循环，重复 start 先取消旧 delay 再立即扫；onPause 提前停表，配置关闭 stopAll。
+- 忙碌串页：`StrategyMergeBridge.busy` 从全局布尔改为按 Activity owner 的弱集合；一页聚合/筛选不再挡住另一页，`clear()` 不再抹掉其他页的 busy。
+- 快照串页：聚合快照改按 owner 弱键保存；关闭/销毁一页只清自己的快照与状态，其他详情页的并集和筛选不受影响。
+- 看门狗误刷写标记：只有文本确实变化且写入成功才 `noteWrite()`；无变化的 700ms 周期刷新不再反复挡住筛选重算。
+- 定时重取停摆：degraded 且保留更大旧缓存时补写 `finishedAt`，使 refreshDue 仍能按周期触发下一轮。
+- 看门狗清理：`clearState` 先 stopWatch；tick 续排前以 `shouldRearmWatch` 校验当前登记身份，关闭聚合或回滚后在途 tick 不再复活循环。
+
+### 行情 / 自选与直达
+
+- 板块压缩兜底：`MarketSectorCompactFeature` 只接受非根、已显示且有网格的 ViewGroup，不再把 DecorView 当板块容器误压整页。
+- 概览切图：`MarketOverviewCompactFeature` 切换图表后重新应用目标高度，新加载的图不再漏压。
+- 方向筛选还原与缓存：关闭筛选时 `patcher.restoreAll()` 恢复所有记录行（含已离屏/回收行）；重建宿主行时按当前 TextView identity 重新核对缓存。
+- 底栏宽度：`DockCleanFeature` 记录 `refContainerW`，父容器可用宽度变化超过 5% 时用 `rescaledDockRowBaseline` 重算并重排，宿主复用行对象也不再沿用转屏前基准。
+- 行情直达：`StgDirectQuoteFeature` 只给实际转换成功的源对象记映射，正常命中直接返回下标，未命中再由 `findConvertedIndex` 做保底扫描，不再每次点选前反射整张表。
+- 自选高亮：加粗不再覆盖斜体，三档配色随行情原地刷新；刷新锁以真实适配器对象为 key，不再共用一个布尔，列表行数据只取一次，`BigDecimal` 直接取符号判断档位，候选字段按类缓存。
+- 自选失败可见：adapter/getView 钩子单独计数，缺失或零新增会告警；资源 ID 查不到时缓存 -1 防止逐行重试，失效探测不再每行重复。
+- 复制导出两阶段：`ZxGroupStocks` 拆为 `Captured` 主线程采集与纯数据 `build`；反射、格式化、排序值、去重放到现有 exporter 后台执行，再回主线程复制/分享/绘图，Activity 已销毁则丢弃结果；热重载时旧导出线程正确释放。
+
+### AI 盯盘 / 截图
+
+- 保存识别：`AiStareJs.armSkip` 首次全扫查看 `getClientRects` 与 computedStyle，排除 display:none / visibility:hidden / opacity:0，隐藏的旧成功提示不再误触发保存。
+- 价格页守卫：`AiStareQuickConfigTargets.isPricePage` 用 `java.net.URI` 校验 https、官方 host 与指定 path，query / fragment 不能注入路径。
+- 异步回填：AI 盯盘取数带请求代次 gate；点击、页面重载、关闭开关会使旧请求失效，worker 回包前复核 token、开关、Activity、URL 与股票代码，过期的 fill/save 被丢弃。
+- 输入框归属：向上找输入框时按本节点的标签文本范围匹配，不再把相邻行/涨到跌到的标签串到别的输入框。
+- 保存后收页：不再把 `ActivityThread.mActivities` 的 ArrayMap 迭代顺序当任务栈；只对真实前台、属于盯盘族的页 finish，再由真实栈顶轮询逐层返回。
+- 截图取消：取消后把执行器与已排队保存任务一起去掉，排队任务不再在取消后落相册。
+- 就绪轮询：标题资源 ID 失败也缓存 -1，可见区域判断复用 Rect，减少 48ms 轮询的重复查找和分配。
+
+### 联网与诊断
+
+- HostNet 地址归属：删掉 ThreadLocal pendingUrl，`StreamUrlRegistry` 按实际 `OutputStream` 弱键保存 URL；预先挂 `getOutputStream` 的返回流登记，写钩子只在对应流上读一次并 finally 清除，不再让同线程后续无关写入沾到旧 URL。
+
+### 验证
+
+- `:app:testReleaseUnitTest --no-daemon`：71 suites / 538 tests / 0 failures / 0 errors / 0 skipped；新增回归覆盖循环唯一性、按页 busy/快照、安装回滚、配置 gate、延时同步、AI 请求 gate、标题回退、筛选缓存与还原、底栏宽度、导出两阶段等。
+- `:app:assembleDebug` BUILD SUCCESSFUL；`tools/hygiene.py`、`tools/ci/check_links.py`、`git diff --check` 全部 exit 0；MuMu 15 + 国信金太阳 8.9.0 覆盖安装日志：功能安装完成 20/20，共 70 个钩子。
+- 已登录账号实机冒烟：首页/自选/行情/智能选股/智能盯盘可进入；自选复制实际成功 104 只，日志确认主线程采集 → 工作线程构建 → 主线程复制；临时策略 QA20261226 创建后已删除。聚合组实配、AI 盯盘规则保存、截图添加、转屏与部分导出菜单仍未覆盖。
+
+---
+
+
 ## [4.1.1] — 2026-12-03
 
 > 一轮全是「我的策略聚合」取数的提速与两处错显修复，功能页没有新增项，按 `docs/VERSIONING.md` §1 进补丁版本。
